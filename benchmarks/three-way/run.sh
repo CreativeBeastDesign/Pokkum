@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
-# Builds one identical SvelteKit app three ways and reports what each costs.
+# Builds one identical SvelteKit app four ways and reports what each costs.
 #
-# Everything it measures is measured the same way for all three variants, with
+# Everything it measures is measured the same way for all four variants, with
 # the same external tools, against the same source tree. Nothing here is
-# Pokkum-specific except the third build command.
+# Pokkum-specific except the fourth build command.
 #
-#   ./run.sh                  # build all three and print the table
+#   ./run.sh                  # build all four and print the table
 #   ./run.sh --keep           # leave the images behind for your own poking
 #   ./run.sh --no-scan        # skip the CVE scan (it is the slow part)
 #
@@ -27,6 +27,7 @@ done
 
 NAIVE_TAG="pokkum-bench-naive:local"
 TUNED_TAG="pokkum-bench-tuned:local"
+DISTROLESS_TAG="pokkum-bench-distroless:local"
 POKKUM_REPO="pokkum-bench-pokkum"
 POKKUM_TAG="$POKKUM_REPO:local"
 
@@ -121,15 +122,15 @@ log() { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 zero_default() { local v; v="$(cat)"; echo "${v:-0}"; }
 
 # ---------------------------------------------------------------------------
-# Lockfiles. The two Dockerfile variants are npm-based and the tuned one uses
-# `npm ci`, which requires a package-lock.json; Pokkum resolves through bun and
-# wants a bun.lock. Both are generated from the SAME package.json, so this is
-# each ecosystem's resolution of one dependency set, not two different sets.
-# Generated rather than committed so the comparison always reflects what those
-# tools do today.
+# Lockfiles. The three Dockerfile variants are npm-based, and the tuned and
+# distroless ones use `npm ci`, which requires a package-lock.json; Pokkum
+# resolves through bun and wants a bun.lock. Both are generated from the SAME
+# package.json, so this is each ecosystem's resolution of one dependency set,
+# not two different sets. Generated rather than committed so the comparison
+# always reflects what those tools do today.
 # ---------------------------------------------------------------------------
 if [ ! -f app/package-lock.json ]; then
-  log "Generating package-lock.json (needed by npm ci in the tuned variant)"
+  log "Generating package-lock.json (needed by npm ci in the tuned and distroless variants)"
   ( cd app && npm install --package-lock-only --silent >/dev/null )
 fi
 if [ ! -f app/bun.lock ] && [ ! -f app/bun.lockb ]; then
@@ -140,26 +141,29 @@ fi
 # ---------------------------------------------------------------------------
 # Build 1 & 2 — the Dockerfiles
 # ---------------------------------------------------------------------------
-log "Variant 1/3: naive Dockerfile"
+log "Variant 1/4: naive Dockerfile"
 docker build -q -f Dockerfile.naive -t "$NAIVE_TAG" app >/dev/null
 
-log "Variant 2/3: tuned multi-stage Dockerfile"
+log "Variant 2/4: tuned multi-stage Dockerfile"
 docker build -q -f Dockerfile.tuned -t "$TUNED_TAG" app >/dev/null
 
+log "Variant 3/4: distroless Dockerfile"
+docker build -q -f Dockerfile.distroless -t "$DISTROLESS_TAG" app >/dev/null
+
 # ---------------------------------------------------------------------------
-# Build 3 — Pokkum. Twice, into an OCI layout, so the digests of two
+# Build 4 — Pokkum. Twice, into an OCI layout, so the digests of two
 # independent builds of identical source can be compared byte-for-byte.
 # ---------------------------------------------------------------------------
-log "Variant 3/3: pokkum (build 1 of 2)"
+log "Variant 4/4: pokkum (build 1 of 2)"
 rm -rf "$RESULTS/oci-a" "$RESULTS/oci-b"
 pokkum build app --to-oci-layout "$RESULTS/oci-a" --tag local >/dev/null
 
-log "Variant 3/3: pokkum (build 2 of 2, to compare digests)"
+log "Variant 4/4: pokkum (build 2 of 2, to compare digests)"
 pokkum build app --to-oci-layout "$RESULTS/oci-b" --tag local >/dev/null
 
 # Load it into Docker too, so size, shell and CVE columns are measured with
-# exactly the same commands as the other two variants.
-log "Variant 3/3: loading into the local daemon for measurement"
+# exactly the same commands as the other three variants.
+log "Variant 4/4: loading into the local daemon for measurement"
 pokkum build app --local --tag local >/dev/null
 
 # ---------------------------------------------------------------------------
@@ -191,16 +195,16 @@ fi
 # ---------------------------------------------------------------------------
 OUT="$RESULTS/results.md"
 {
-  echo "| | Naive Dockerfile | Tuned multi-stage | Pokkum |"
-  echo "|---|---|---|---|"
-  echo "| Image size (MB) | $(image_size_mb "$NAIVE_TAG") | $(image_size_mb "$TUNED_TAG") | $(image_size_mb "$POKKUM_TAG") |"
-  echo "| OS packages | $(os_packages "$NAIVE_TAG") | $(os_packages "$TUNED_TAG") | $(os_packages "$POKKUM_TAG") |"
-  echo "| HIGH+CRITICAL CVEs | $(cve_count "$NAIVE_TAG") | $(cve_count "$TUNED_TAG") | $(cve_count "$POKKUM_TAG") |"
-  echo "| Shell in the image | $(has_shell "$NAIVE_TAG") | $(has_shell "$TUNED_TAG") | $(has_shell "$POKKUM_TAG") |"
-  echo "| Reproducible build | no (by construction) | no (by construction) | $REPRO |"
-  echo "| SBOM | no | no | yes |"
-  echo "| SLSA provenance | no | no | yes |"
-  echo "| Lines of build config you maintain | $(grep -cvE '^\s*(#|$)' Dockerfile.naive) | $(grep -cvE '^\s*(#|$)' Dockerfile.tuned) | 0 |"
+  echo "| | Naive Dockerfile | Tuned multi-stage | Distroless | Pokkum |"
+  echo "|---|---|---|---|---|"
+  echo "| Image size (MB) | $(image_size_mb "$NAIVE_TAG") | $(image_size_mb "$TUNED_TAG") | $(image_size_mb "$DISTROLESS_TAG") | $(image_size_mb "$POKKUM_TAG") |"
+  echo "| OS packages | $(os_packages "$NAIVE_TAG") | $(os_packages "$TUNED_TAG") | $(os_packages "$DISTROLESS_TAG") | $(os_packages "$POKKUM_TAG") |"
+  echo "| HIGH+CRITICAL CVEs | $(cve_count "$NAIVE_TAG") | $(cve_count "$TUNED_TAG") | $(cve_count "$DISTROLESS_TAG") | $(cve_count "$POKKUM_TAG") |"
+  echo "| Shell in the image | $(has_shell "$NAIVE_TAG") | $(has_shell "$TUNED_TAG") | $(has_shell "$DISTROLESS_TAG") | $(has_shell "$POKKUM_TAG") |"
+  echo "| Reproducible build | no (by construction) | no (by construction) | no (by construction) | $REPRO |"
+  echo "| SBOM | no | no | no | yes |"
+  echo "| SLSA provenance | no | no | no | yes |"
+  echo "| Lines of build config you maintain | $(grep -cvE '^\s*(#|$)' Dockerfile.naive) | $(grep -cvE '^\s*(#|$)' Dockerfile.tuned) | $(grep -cvE '^\s*(#|$)' Dockerfile.distroless) | 0 |"
   echo
   echo "Scanner: ${SCANNER:-none (CVE and package columns not measured)}. "
   echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH. Generated by \`benchmarks/three-way/run.sh\`."
@@ -212,5 +216,5 @@ echo
 echo "Written to $OUT — paste it anywhere, or re-run it yourself and disagree."
 
 if [ "$KEEP" = "0" ]; then
-  docker rmi -f "$NAIVE_TAG" "$TUNED_TAG" "$POKKUM_TAG" >/dev/null 2>&1 || true
+  docker rmi -f "$NAIVE_TAG" "$TUNED_TAG" "$DISTROLESS_TAG" "$POKKUM_TAG" >/dev/null 2>&1 || true
 fi

@@ -1,0 +1,36 @@
+# Variant 3 — "the distroless Dockerfile someone who has read about container
+# security writes". Same multi-stage builder as Dockerfile.tuned — alpine,
+# production-only deps — but the runtime layer is Google's
+# `distroless/nodejs22-debian12:nonroot` instead of `node:22-alpine`: no
+# shell, no package manager, so no apk-sourced CVE feed and nowhere for
+# someone who lands RCE to get an interactive prompt.
+#
+# What it still cannot give you, no matter how carefully it is written:
+#   - `npm ci` resolves against the network at image-build time, so the image
+#     is not reproducible from source alone;
+#   - no SBOM, no provenance, no signature, unless you bolt on more tooling;
+#   - every layer is invalidated by any source change, since COPY . . is one
+#     cache key for the whole tree;
+#   - the base is pinned by tag, not digest — `pokkum.lock` records base
+#     images by digest after the first build, this Dockerfile records
+#     whatever distroless's maintainers last pushed to that tag.
+FROM node:22-alpine AS builder
+
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm ci
+
+COPY . .
+RUN npm run build && npm prune --omit=dev
+
+FROM gcr.io/distroless/nodejs22-debian12:nonroot AS runtime
+
+WORKDIR /app
+
+COPY --from=builder --chown=nonroot:nonroot /app/build ./build
+COPY --from=builder --chown=nonroot:nonroot /app/node_modules ./node_modules
+COPY --from=builder --chown=nonroot:nonroot /app/package.json ./package.json
+
+EXPOSE 3000
+CMD ["build/index.js"]

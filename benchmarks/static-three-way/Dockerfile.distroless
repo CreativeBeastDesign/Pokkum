@@ -1,0 +1,36 @@
+# Variant 4 — "the distroless Dockerfile someone who has read about container
+# security writes". Caddy already ships a statically-linked Go binary — pull
+# it out of the vendor's own Alpine image and run it on a base with no shell
+# and no package manager, instead of shipping Caddy's Alpine runtime whole.
+# Reuses the exact same Caddyfile as Dockerfile.caddy, so routing behaviour is
+# identical and only the base image differs.
+#
+# What it still cannot give you, no matter how carefully it is written:
+#   - no automatic Brotli/Gzip/Zstd precompression — Caddy compresses on the
+#     fly, at the cost of CPU on every request, rather than shipping
+#     precompressed sidecars the way `precompressutils` does;
+#   - the extracted binary is pinned to whatever `caddy:alpine` last pushed,
+#     by tag, not digest — this Dockerfile can drift under you between builds;
+#   - no reproducible build, no SBOM, no provenance, no signature, unless you
+#     bolt on more tooling.
+FROM node:22-alpine AS builder
+
+WORKDIR /app
+
+COPY package*.json ./
+RUN npm ci
+
+COPY . .
+RUN npm run build
+
+FROM caddy:alpine AS caddy-bin
+
+FROM gcr.io/distroless/base-debian12 AS runtime
+
+COPY --from=caddy-bin /usr/bin/caddy /usr/bin/caddy
+COPY --from=builder /app/build /usr/share/caddy
+COPY Caddyfile /etc/caddy/Caddyfile
+
+EXPOSE 80
+ENTRYPOINT ["/usr/bin/caddy"]
+CMD ["run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]

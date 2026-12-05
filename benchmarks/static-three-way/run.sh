@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 #
-# Builds one identical static SvelteKit app four ways and reports what each costs:
+# Builds one identical static SvelteKit app five ways and reports what each costs:
 #   1. Nginx on Debian (nginx:latest)
 #   2. Nginx on Alpine (nginx:alpine)
 #   3. Caddy on Alpine (caddy:alpine)
-#   4. Pokkum (--strategy=static on chainguard/static with pokkum-static PID 1)
+#   4. Caddy's static binary on a distroless base (no shell, no package manager)
+#   5. Pokkum (--strategy=static on chainguard/static with pokkum-static PID 1)
 #
 # Usage:
-#   ./run.sh                  # build all four and print the table
+#   ./run.sh                  # build all five and print the table
 #   ./run.sh --keep           # leave images behind
 #   ./run.sh --no-scan        # skip the CVE scan (the slow part)
 #   ./run.sh <project-dir>    # point to a custom static project
@@ -43,6 +44,7 @@ done
 NGINX_TAG="pokkum-bench-static-nginx:local"
 ALPINE_TAG="pokkum-bench-static-alpine:local"
 CADDY_TAG="pokkum-bench-static-caddy:local"
+DISTROLESS_TAG="pokkum-bench-static-distroless:local"
 POKKUM_REPO="pokkum-bench-static-pokkum"
 POKKUM_TAG="$POKKUM_REPO:local"
 
@@ -152,23 +154,26 @@ cp Caddyfile "$APP_DIR/" 2>/dev/null || true
 # ---------------------------------------------------------------------------
 # Builds
 # ---------------------------------------------------------------------------
-log "Variant 1/4: Nginx (Debian)"
+log "Variant 1/5: Nginx (Debian)"
 docker build -q -f Dockerfile.nginx -t "$NGINX_TAG" "$APP_DIR" >/dev/null
 
-log "Variant 2/4: Nginx (Alpine)"
+log "Variant 2/5: Nginx (Alpine)"
 docker build -q -f Dockerfile.alpine -t "$ALPINE_TAG" "$APP_DIR" >/dev/null
 
-log "Variant 3/4: Caddy (Alpine)"
+log "Variant 3/5: Caddy (Alpine)"
 docker build -q -f Dockerfile.caddy -t "$CADDY_TAG" "$APP_DIR" >/dev/null
 
-log "Variant 4/4: Pokkum (--strategy=static, build 1 of 2)"
+log "Variant 4/5: Caddy binary on distroless"
+docker build -q -f Dockerfile.distroless -t "$DISTROLESS_TAG" "$APP_DIR" >/dev/null
+
+log "Variant 5/5: Pokkum (--strategy=static, build 1 of 2)"
 rm -rf "$RESULTS/oci-a" "$RESULTS/oci-b"
 "$POKKUM_BIN" build "$APP_DIR" --strategy=static --to-oci-layout "$RESULTS/oci-a" --tag local >/dev/null
 
-log "Variant 4/4: Pokkum (--strategy=static, build 2 of 2 for reproducibility check)"
+log "Variant 5/5: Pokkum (--strategy=static, build 2 of 2 for reproducibility check)"
 "$POKKUM_BIN" build "$APP_DIR" --strategy=static --to-oci-layout "$RESULTS/oci-b" --tag local >/dev/null
 
-log "Variant 4/4: loading Pokkum image into local Docker daemon"
+log "Variant 5/5: loading Pokkum image into local Docker daemon"
 "$POKKUM_BIN" build "$APP_DIR" --strategy=static --local --tag local >/dev/null
 
 # ---------------------------------------------------------------------------
@@ -196,46 +201,51 @@ log "Measuring image sizes"
 SIZE_NGINX=$(image_size_mb "$NGINX_TAG")
 SIZE_ALPINE=$(image_size_mb "$ALPINE_TAG")
 SIZE_CADDY=$(image_size_mb "$CADDY_TAG")
+SIZE_DISTROLESS=$(image_size_mb "$DISTROLESS_TAG")
 SIZE_POKKUM=$(image_size_mb "$POKKUM_TAG")
 
 log "Measuring shells in images"
 SHELL_NGINX=$(has_shell "$NGINX_TAG")
 SHELL_ALPINE=$(has_shell "$ALPINE_TAG")
 SHELL_CADDY=$(has_shell "$CADDY_TAG")
+SHELL_DISTROLESS=$(has_shell "$DISTROLESS_TAG")
 SHELL_POKKUM=$(has_shell "$POKKUM_TAG")
 
 log "Scanning packages and vulnerabilities"
 PKGS_NGINX=$(os_packages "$NGINX_TAG")
 PKGS_ALPINE=$(os_packages "$ALPINE_TAG")
 PKGS_CADDY=$(os_packages "$CADDY_TAG")
+PKGS_DISTROLESS=$(os_packages "$DISTROLESS_TAG")
 PKGS_POKKUM=$(os_packages "$POKKUM_TAG")
 
 CVES_NGINX=$(cve_count "$NGINX_TAG")
 CVES_ALPINE=$(cve_count "$ALPINE_TAG")
 CVES_CADDY=$(cve_count "$CADDY_TAG")
+CVES_DISTROLESS=$(cve_count "$DISTROLESS_TAG")
 CVES_POKKUM=$(cve_count "$POKKUM_TAG")
 
 LINES_NGINX=$(count_lines Dockerfile.nginx nginx.conf)
 LINES_ALPINE=$(count_lines Dockerfile.alpine nginx.conf)
 LINES_CADDY=$(count_lines Dockerfile.caddy Caddyfile)
+LINES_DISTROLESS=$(count_lines Dockerfile.distroless Caddyfile)
 
 # ---------------------------------------------------------------------------
 # Report Output
 # ---------------------------------------------------------------------------
 OUT="$RESULTS/results.md"
 {
-  echo "| | Nginx (Debian) | Nginx (Alpine) | Caddy (Alpine) | Pokkum (\`--strategy=static\`) |"
-  echo "|---|---|---|---|---|"
-  echo "| Image size (MB) | $SIZE_NGINX | $SIZE_ALPINE | $SIZE_CADDY | **$SIZE_POKKUM** |"
-  echo "| OS packages | $PKGS_NGINX | $PKGS_ALPINE | $PKGS_CADDY | **$PKGS_POKKUM** |"
-  echo "| HIGH+CRITICAL CVEs | $CVES_NGINX | $CVES_ALPINE | $CVES_CADDY | **$CVES_POKKUM** |"
-  echo "| Shell in the image | $SHELL_NGINX | $SHELL_ALPINE | $SHELL_CADDY | **$SHELL_POKKUM** |"
-  echo "| Base distribution | Debian GNU/Linux | Alpine Linux | Alpine Linux | **chainguard/static** (libc-free) |"
-  echo "| PID 1 Process | nginx (master) | nginx (master) | caddy | **pokkum-static** (Go) |"
-  echo "| Precompressed sidecars (.br/.gz/.zst) | manual | manual | manual | **automatic** (\`precompressutils\`) |"
-  echo "| Reproducible build | no (by construction) | no (by construction) | no (by construction) | $REPRO |"
-  echo "| SBOM / SLSA Provenance | no | no | no | **yes** |"
-  echo "| Lines of build & server config | $LINES_NGINX | $LINES_ALPINE | $LINES_CADDY | **0** |"
+  echo "| | Nginx (Debian) | Nginx (Alpine) | Caddy (Alpine) | Caddy (distroless) | Pokkum (\`--strategy=static\`) |"
+  echo "|---|---|---|---|---|---|"
+  echo "| Image size (MB) | $SIZE_NGINX | $SIZE_ALPINE | $SIZE_CADDY | $SIZE_DISTROLESS | **$SIZE_POKKUM** |"
+  echo "| OS packages | $PKGS_NGINX | $PKGS_ALPINE | $PKGS_CADDY | $PKGS_DISTROLESS | **$PKGS_POKKUM** |"
+  echo "| HIGH+CRITICAL CVEs | $CVES_NGINX | $CVES_ALPINE | $CVES_CADDY | $CVES_DISTROLESS | **$CVES_POKKUM** |"
+  echo "| Shell in the image | $SHELL_NGINX | $SHELL_ALPINE | $SHELL_CADDY | $SHELL_DISTROLESS | **$SHELL_POKKUM** |"
+  echo "| Base distribution | Debian GNU/Linux | Alpine Linux | Alpine Linux | distroless/base (Debian) | **chainguard/static** (libc-free) |"
+  echo "| PID 1 Process | nginx (master) | nginx (master) | caddy | caddy | **pokkum-static** (Go) |"
+  echo "| Precompressed sidecars (.br/.gz/.zst) | manual | manual | manual | manual | **automatic** (\`precompressutils\`) |"
+  echo "| Reproducible build | no (by construction) | no (by construction) | no (by construction) | no (by construction) | $REPRO |"
+  echo "| SBOM / SLSA Provenance | no | no | no | no | **yes** |"
+  echo "| Lines of build & server config | $LINES_NGINX | $LINES_ALPINE | $LINES_CADDY | $LINES_DISTROLESS | **0** |"
   echo
   echo "Scanner: ${SCANNER:-none (CVE and package columns not measured)}. "
   echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH. Generated by \`benchmarks/static-three-way/run.sh\`."
@@ -247,5 +257,5 @@ echo
 echo "Written to $OUT"
 
 if [ "$KEEP" = "0" ]; then
-  docker rmi -f "$NGINX_TAG" "$ALPINE_TAG" "$CADDY_TAG" "$POKKUM_TAG" >/dev/null 2>&1 || true
+  docker rmi -f "$NGINX_TAG" "$ALPINE_TAG" "$CADDY_TAG" "$DISTROLESS_TAG" "$POKKUM_TAG" >/dev/null 2>&1 || true
 fi
