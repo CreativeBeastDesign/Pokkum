@@ -8,8 +8,7 @@ Regenerate with: make docs   (or: go run ./scripts/gen-docs)
 
 | Field | Value |
 | --- | --- |
-| Status | open |
-| Stage | backlog |
+| Status | shipped |
 | Kind | hardening |
 | Tier | polish |
 | Area | Supply Chain & Attestation |
@@ -55,6 +54,22 @@ What remains is the original narrow issue only: an explicit
 same project still share one `pokkum.lock` slot. That is a stable-pin annoyance rather
 than a correctness hole — the identity guard shipped with the per-ref lock work means
 neither build can be served the other's image content.
+
+Shipped 2026-12-05, after the deferral turned out to rest on a false premise: the identity
+guard ran for `custom` slots only, so `pokkum base update` (which resolved the shared
+`chainguard` slot to glibc-dynamic) moved every later `--strategy=static` build onto glibc
+— 8.2 → 16.0 MB, 3 → 7 OS packages, labels still naming chainguard/static. Static builds
+now use their own `chainguard-static` preset, and the guard covers every preset.
+
+## Implementation
+
+- [internal/ports/baseimage.go](../../internal/ports/baseimage.go)
+- [internal/adapters/baseimage/resolver.go](../../internal/adapters/baseimage/resolver.go)
+- [internal/adapters/baseimage/lockkey_test.go](../../internal/adapters/baseimage/lockkey_test.go)
+
+## Known Limitations
+
+- An existing lockfile keeps its old `chainguard` entry; a static project re-pins under `chainguard-static` on its next build (one registry resolve, no manual step).
 
 ## Related
 

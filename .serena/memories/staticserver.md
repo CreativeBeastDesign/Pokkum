@@ -19,7 +19,7 @@ runtime.
   `POKKUM_STATIC_ROOTS`, `POKKUM_STATIC_FALLBACK`).
 - Server features: GET/HEAD only, multi-root fall-through across `POKKUM_STATIC_ROOTS`
   (default `/app/client:/app/prerendered`), final 404, `Range`/`If-Range` (206),
-  strong ETags, Content-Encoding negotiation against `.gz`/`.br`/`.zst` sidecars,
+  strong ETags, Content-Encoding negotiation (br > gzip > zstd) against `.br`/`.gz` sidecars (`.zst` honoured if present; not generated since 2026-12-05),
   immutable cache headers, `/healthz`+`/readyz` probes, graceful shutdown.
 - **Conditional GET (`If-None-Match` → 304, fixed 2026-08-19).** The server always
   computed and sent a strong `ETag` but never checked `If-None-Match` at all — no

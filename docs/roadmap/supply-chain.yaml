@@ -585,8 +585,7 @@ items:
 
   - id: chainguard-static-preset
     title: "Dedicated chainguard-static base image preset"
-    stage: backlog
-    status: open
+    status: shipped
     kind: hardening
     tier: polish
     summary: "Give --strategy=static its own base-image preset so it stops sharing a pokkum.lock slot with an explicit chainguard glibc-dynamic --base build."
@@ -619,7 +618,84 @@ items:
       same project still share one `pokkum.lock` slot. That is a stable-pin annoyance rather
       than a correctness hole — the identity guard shipped with the per-ref lock work means
       neither build can be served the other's image content.
+
+      Shipped 2026-12-05, after the deferral turned out to rest on a false premise: the identity
+      guard ran for `custom` slots only, so `pokkum base update` (which resolved the shared
+      `chainguard` slot to glibc-dynamic) moved every later `--strategy=static` build onto glibc
+      — 8.2 → 16.0 MB, 3 → 7 OS packages, labels still naming chainguard/static. Static builds
+      now use their own `chainguard-static` preset, and the guard covers every preset.
+    impl:
+      - internal/ports/baseimage.go
+      - internal/adapters/baseimage/resolver.go
+      - internal/adapters/baseimage/lockkey_test.go
+    limitations:
+      - "An existing lockfile keeps its old `chainguard` entry; a static project re-pins under `chainguard-static` on its next build (one registry resolve, no manual step)."
     related: ["custom-base-lock-slot", "init-generates-invalid-config"]
+
+  - id: scanner-distro-source-packages
+    title: "Image scanner finds Debian/Alpine library CVEs and rates them"
+    status: shipped
+    kind: hardening
+    tier: foundation
+    summary: "`pokkum scan` and the build's base-image CVE gate query OS packages under their source package, hydrate OSV's batch stubs, and score CVSS vectors — matching trivy's findings on distroless bases."
+    problem: |
+      The OSV-backed image scanner queried Debian binary packages (`libssl3`) where OSV keys
+      advisories by source package (`openssl`), read severity from `querybatch` results that only
+      ever carry `{id, modified}`, parsed CVSS vectors as numbers and matched fix versions across
+      Debian releases. On `distroless/cc-debian12` it reported none of trivy's libssl3 finding and
+      rated every Debian finding "medium". The test mock encoded the same assumptions.
+    impl:
+      - internal/adapters/scanner/osvrecord.go
+      - internal/adapters/scanner/adapter.go
+      - internal/adapters/scannerutils/scannerutils.go
+    limitations:
+      - "Where Debian has not assigned an urgency, severity comes from the record's CVSS v3 vector (NVD-style), which can rank unfixed glibc/openssl CVEs HIGH or CRITICAL where trivy's vendor consensus says LOW/MEDIUM — so an opt-in `--fail-on-cve` gate on a Debian base is stricter than trivy."
+      - "Records carrying only CVSS v2 or v4 vectors fall back to a `medium` rating."
+      - "Each distinct advisory costs one extra OSV request per process (eight in parallel); a failed fetch marks the scan incomplete."
+    related: ["chainguard-static-preset", "cve-gate-fixable-only-and-scan-reuse"]
+
+  - id: cve-gate-fixable-only-and-scan-reuse
+    title: "CVE gate counts only fixable findings; base-image scans can be reused locally"
+    status: shipped
+    kind: hardening
+    tier: foundation
+    summary: "`--fail-on-cve` gates only on findings that have a fix (like `trivy --ignore-unfixed`, `--fail-on-unfixed` restores strict), and a local build may reuse a recorded base-image scan whose inputs are unchanged and that is under 24 h old."
+    flags: ["--fail-on-cve", "--fail-on-unfixed", "--reuse-scan", "--rescan"]
+    problem: |
+      Two unfixed glibc CVEs (e.g. CVE-2026-5450, CVSS 9.8) rate CRITICAL on every Debian base
+      and Debian has no fix, so a strict `--fail-on-cve=critical` gate could never pass on any
+      Debian base, with nothing the user could do about it. Separately, every build re-scanned
+      the base image against OSV (~11 s) even when nothing that decides the result had changed,
+      and the scan sat in front of the SvelteKit build instead of beside it.
+    decision: |
+      - **Fixable-only by default.** `ports.ThresholdExceeded` is the one threshold decision, used
+        by the live scanner, by a reused scan and by the offline/hermetic cached-audit path.
+        Unfixed findings are still reported and logged with a count. A Bun advisory bounded by
+        `last_affected` is fixable (any later Bun release fixes it). `pokkum.lock` records the
+        fixable/unfixed split per base digest (a `scan` object); an older lock without it is
+        gated strictly, and the build says so.
+      - **Scan reuse.** The key is a sha256 over the base digest, platform set, app runtime, Bun
+        version, VEX exemptions (with expiry and whether each is active now), the
+        fail-on-unfixed policy, and the scanner's result-format version plus the embedded
+        advisory snapshot (date and content hash). It is stored with the scan time in
+        `pokkum.lock`. A push and `pokkum scan` always scan fresh. A local build reuses on
+        `--reuse-scan`/`POKKUM_REUSE_SCAN=1` or after a `[Y/n]` prompt when stdin and stderr are
+        terminals; core re-derives the key from the freshly resolved base before honouring it.
+      - **Overlap.** For non-push builds the base-image scan now runs alongside the SvelteKit
+        build and is joined just before packaging; a gate failure cancels the build. SBOM
+        generation now overlaps publish.
+    impl:
+      - internal/ports/scanner.go
+      - internal/adapters/scanner/adapter.go
+      - internal/adapters/scanner/record.go
+      - internal/core/scanreuse.go
+      - internal/core/pipeline.go
+      - cmd/pokkum/scanreuse.go
+    limitations:
+      - "An SBOM failure that lands after publish completed still fails the build, but the image is already published (and for a push, without its SBOM attached)."
+      - "Reuse is keyed by base digest, so `--update-base` with an unchanged digest keeps the record; any other re-pin drops it."
+      - "The fixable/unfixed split is written by a second lock write (`ScanRecordStore`), not by `RecordScanResult`; if that write fails, the next offline build falls back to the strict gate."
+    related: ["scanner-distro-source-packages"]
 
   - id: verify-base-on-cache-hit
     title: "Verify base image on cache hit"

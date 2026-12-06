@@ -7,6 +7,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Smaller images, cheaper deploys, and a vulnerability scanner that now sees what trivy sees.
+
+### Changed
+
+- **Default Bun runtime raised to 1.4.5** (from 1.4.4), which fixes GHSA-p268-p2w7-qr8x, a HIGH
+  use-after-free in Bun's bundled HTTP/3 stack. Images built without `--bun-version` get a new
+  Bun layer. 1.4.5's checksums are pinned and were GPG-verified.
+- **Leaner default base for Bun builds.** When `base` is unset and nothing in your dependency
+  trees needs a library beyond glibc, Pokkum now builds on `distroless/base-nossl-debian12`
+  (about 9 MB smaller, and without OpenSSL, the source of the default base's only HIGH CVE).
+  Pokkum checks your production dependencies before the build and the actual build output
+  after it. If a native addon needs `libstdc++` or another library, the build fails and names
+  it; set `base: distroless` to keep `cc-debian12`. Offline and hermetic builds keep the base
+  they have pinned. `pokkum init` no longer writes `base: distroless`
+  into new configs, so new projects get this default.
+- **Dependency layers are stable across commits.** `node_modules`, `vendor` and `native` no
+  longer take the commit time as their timestamp, so a commit that only changes app code
+  re-uploads and re-pulls only the app layers.
+- **Smaller cached layers.** The Bun, `pokkum-init` and `pokkum-static` layers are compressed
+  harder, about 5 MB less to pull per platform. The first build after upgrading recompresses
+  the Bun layer once. `pokkum-init` and `pokkum-static` are built without HTTP/2 support,
+  which they never used (about 0.5 MB each).
+- **`--strategy=static` writes `.zst` sidecars only on request** (`--precompress-zstd`).
+  `pokkum-static` prefers Brotli or gzip, so they were almost never served; leaving them out
+  shrinks the asset layer by about 25%.
+- **Unreachable `node_modules` JavaScript is left out.** For packages with an `exports` map,
+  files nothing can load (CDN/UMD bundles, alternate builds, tests) are no longer shipped;
+  packages without `exports` or with a computed `require()` stay whole. `--no-prune-unreachable`
+  keeps everything.
+- **Server source maps leave the image.** Layered images no longer ship adapter-node's `*.map`
+  files unless `--sourcemap` is set; they are kept in `.pokkum/sourcemaps/` and, on push,
+  attached to the image as an OCI referrer. Together with the pruning above: 150.4 → 143.9 MB
+  on the benchmark app.
+- **Layers are ordered by how often they change**: dependencies before app code, so an
+  app-only deploy reuses more of what nodes already have.
+- **Precompressed copies only when worth it**: a `.gz`/`.br` is written only if it saves at
+  least 1 KB and 10%. `.zst` sidecars for `--strategy=static` are back as an opt-in
+  (`--precompress-zstd`).
+- **`--base chainguard` checks your native addons** against what `glibc-dynamic` provides
+  (it has `libstdc++`, but no `libssl` or `libgomp`) and fails the build naming the library,
+  instead of shipping an image that cannot start.
+- **Faster readiness and 304s.** `pokkum-init` probes the app every 150 ms until it is first
+  ready; `pokkum-static` answers a matching `If-None-Match` without touching the file.
+- **The GitHub Action caches the CLI archive** per version; it is still verified against the
+  release checksums on every run.
+- **`--fail-on-cve` gates on fixable findings.** A finding with no fixed version no longer
+  fails the build; it is reported, and `--fail-on-unfixed` (`security.fail_on_unfixed`,
+  `POKKUM_FAIL_ON_UNFIXED`) restores the strict gate. `pokkum doctor` applies the same
+  policy, and `pokkum base check` shows the fixable maximum and unfixed findings separately.
+- **Unchanged builds can reuse the last scan.** When the base digest, platforms, Bun version,
+  scanner and advisory data, VEX exemptions and gate policy are all unchanged and the scan is under 24 hours old,
+  Pokkum offers to reuse it (`[Y/n]` on a terminal). Push builds always rescan. `--rescan`
+  forces a scan; `--reuse-scan` / `POKKUM_REUSE_SCAN=1` accepts reuse without asking.
+- **Faster builds**: the vulnerability scan runs alongside preparation, the SBOM alongside
+  publishing, and base-image layers are kept in a verified local blob cache, so a warm locked
+  build makes no registry requests for the base (18.0 s → 11.0 s on the benchmark app).
+  `--no-base-cache` / `POKKUM_NO_BASE_CACHE` turns it off; `POKKUM_BASE_CACHE_MAX_MB` caps it
+  (default 2 GiB).
+
+### Fixed
+
+- **`pokkum base update` could move static builds onto a glibc base.** Static builds and
+  `--hardened` builds shared one `pokkum.lock` entry, so updating it switched later static
+  builds from `chainguard/static` (8 MB) to `glibc-dynamic` (16 MB) without warning. Static
+  builds now have their own `chainguard-static` preset. A lock entry for a different image is
+  no longer trusted for any preset.
+- **The image scanner missed Debian library CVEs and rated every Debian finding "medium".**
+  It looked up binary packages (`libssl3`) where the vulnerability database lists source
+  packages (`openssl`), and never read the severity or fix version of a match. It now reports
+  the same findings as trivy on distroless bases, with real severities and fixed versions.
+  **If you use `--fail-on-cve` with a Debian base, expect it to fail where it passed before:**
+  the scanner now sees CVEs it previously missed. Where Debian has not yet rated a CVE, Pokkum
+  uses its CVSS score, which can be higher than trivy's rating.
+- The layer cache now includes the compressor version and settings in its key, so an upgrade
+  can no longer reuse layers compressed by the old one.
+
+### Security
+
+- Refreshed the embedded advisory snapshot (6 new SvelteKit and Bun advisories).
+
 ## [v1.4.0] — 2026-10-26
 
 Apps can now decide when their container is ready, and `pokkum upgrade` tells you what to run

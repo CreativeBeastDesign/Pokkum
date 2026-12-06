@@ -84,7 +84,9 @@ carries the *why* that the checklist row compresses away.
 
 - `2026-09-05` — Two platforms stripped and tarred the same directory concurrently. `striputils` had no lock at all while `precompressutils` had one, and even the lock would not have been enough: it orders writers against writers, never writers against readers. The fix is a build-scoped memo so the work happens once. Read before adding any step that mutates a shared directory in place inside the per-platform fan-out.
 
-### self-invalidating cache key / unobservable-by-construction (1)
+### self-invalidating cache key / unobservable-by-construction (2)
+
+- `2026-12-05` — The layer cache key omitted encoder version and level, and the packager/integration goldens read the developer's real `POKKUM_CACHE_DIR` — a compression change could not move a golden. Read before touching `layercacheutils`, compression settings, or any golden test. Row 28.
 
 - `2026-09-05` — The remote build cache could never hit, on any project, since it shipped: `pokkum.lock` was hashed as project source, but the build stamps `time.Now()` into that file before computing the hash. Invisible because a cache that never hits looks exactly like one that correctly misses. Read before adding any path to a content-addressed key, and before shipping any optimisation whose failure mode is "silently does nothing".
 
@@ -150,7 +152,9 @@ carries the *why* that the checklist row compresses away.
 - `2026-08-16` — `patchPrerenderedHandler`'s "real fixture" regression tests exercised the wrong artifact — the 
 - `2026-08-16` — Multi-platform Static/Layered builds silently collided on a zero-value platform key
 
-### determinism (9)
+### determinism (10)
+
+- `2026-12-05` — node_modules/vendor/native layers were stamped with SOURCE_DATE_EPOCH, so every app-only commit re-pushed the whole dependency tree; 1675d4c had fixed only the binary layers. Read before changing any layer's timestamp. Row 31.
 
 - `2026-09-01` — The first build of any project produced a different image digest from every later build, becaus
 - `2026-08-22` — Sorting the output hid a nondeterministic choice of what went into it
@@ -214,12 +218,16 @@ carries the *why* that the checklist row compresses away.
 - `2026-08-22` — The reproducibility fix reached only misconfigured projects, because the passthrough path got t
 - `2026-08-21` — Every project whose vite.config.ts calls sveltekit() directly produced unreproducible images, b
 
-### fixture fidelity (2)
+### fixture fidelity (3)
+
+- `2026-12-05` — The image scanner queried OSV by binary package (`libssl3`) where OSV keys Debian by source (`openssl`), scored `querybatch` stubs (no severity → always "medium"), parsed CVSS vectors as floats and took another release's fix version; the mock encoded the same shape. Read before touching `internal/adapters/scanner` or mocking any external API. Rows 50, 71.
 
 - `2026-08-21` — The only test that boots a produced image passed throughout the startup-attestation outage, bec
 - `2026-08-17` — Every `--strategy=layered` (default) image was missing its own entrypoint (`/app/server/index.j
 
-### cache-key granularity (2)
+### cache-key granularity (3)
+
+- `2026-12-05` — Two chainguard images (static, `--hardened`) shared one `pokkum.lock` slot, and the ref-identity guard ran only for `custom`; `base update` moved static builds onto glibc (8 → 16 MB). Read before adding a preset or touching `lookupLockedBase`. Row 38.
 
 - `2026-08-19` — Making custom `--base` lock slots per-reference silently unhooked `pokkum base check` and `Reco
 - `2026-08-19` — Every custom `--base` reference shared one `pokkum.lock` slot, so resolving a second custom bas
@@ -234,7 +242,9 @@ carries the *why* that the checklist row compresses away.
 - `2026-08-18` — `--hermetic`'s pathname-Unix-socket gap: researched a full fix, deliberately shipped a narrower
 - `2026-08-17` — PR-4's own problem statement ("readiness races the `init` hook") was checked empirically agains
 
-### validation-gap (2)
+### validation-gap (3)
+
+- `2026-12-05` — `pokkum init` wrote `base: distroless` literally, turning the default into an explicit opt-out of the later lean/static defaults. Read before changing `config.GenerateDefault` or making any default context-dependent. Row 76.
 
 - `2026-08-16` — docker.repo (registry ref) was read from config but never validated for shape
 - `2026-08-16` — .pokkum.yaml config validation had three silent-failure gaps: dead Viper wiring, no per-profile
@@ -244,7 +254,9 @@ carries the *why* that the checklist row compresses away.
 - `2026-08-19` — The synthetic static-strategy fixture fabricated the same flat `prerendered/index.html` shape t
 - `2026-08-18` — A regression test asserted the supervisor layer's timestamp equals `SOURCE_DATE_EPOCH` — which 
 
-### seam-untested (2)
+### seam-untested (3)
+
+- `2026-12-05` — The lean-base check was keyed on "Pokkum picked nossl" (explicit nossl unchecked), ignored offline/hermetic, read dev-only host packages (Mach-O rollup on every Mac), and no test drove `core.Build`. Read before touching `internal/core/leanbase.go` or adding any predict-then-verify guard. Row 27.
 
 - `2026-08-19` — `pokkum init` wrote a config `pokkum build` refused, and the binary already contained the valid
 - `2026-08-19` — `pokkum init` closed by recommending a command it had just guaranteed would fail
@@ -328,3 +340,4 @@ carries the *why* that the checklist row compresses away.
 - `2026-08-16` — **external-tool-output (a new subcategory: non-determinism introduced by a *third-party compiler's* output** — Non-deterministic stub-launcher binary: the suspected root cause (ELF build-id) was wrong
 - `2026-08-16` — **parsing (whole-file regex vs scoped match)** — Adversarial review of SPA-fallback config detector: whole-file regex makes `fallback` detection
 - `2026-08-16` — **dead-code** — .pokkum.yaml config validation had three silent-failure gaps: dead Viper wiring, no per-profile
+- `2026-12-06` — **stale-derived-output** — A sidecar for older content survived when the new content stopped compressing (`precompressutils.writeSidecar`); checklist row 77

@@ -122,6 +122,14 @@ When code changes have occurred, agents **MUST** execute the following 5-step ve
 > [!WARNING]
 > **The five steps do not cover `tests/integration/`, and CI does.** Steps 3 and 5 scope to `./internal/...`; CI runs `go test ./...` plus a real-build E2E job. Run `GOTOOLCHAIN=go$(awk '/^go [0-9]/{print $2}' go.mod) go test -short ./...` before declaring any change complete that touches image labels/annotations, layer compression, tar construction, OCI manifest/config assembly, or any widely-depended-on primitive.
 
+### Base-image scan reuse when iterating locally (`--reuse-scan`)
+
+Every `pokkum build` re-scans the base image against OSV (~11 s). An agent is never a TTY, so it never gets the interactive "reuse that result?" prompt and always scans fresh. When you are iterating on a **local** build (`--local`, `--tarball`, `--to-oci-layout`) and only app code changed, you may pass `--reuse-scan` (or set `POKKUM_REUSE_SCAN=1`): Pokkum then reuses the scan recorded in `pokkum.lock` if nothing that determines it changed and it is under 24 h old, and logs that it did.
+
+- **Never** pass it (or set the env var) for a `--push` build or anything that produces a release artifact. Pokkum refuses reuse on a push regardless, but do not rely on that: a release decision must rest on a fresh scan.
+- Do not use it to "get past" a `--fail-on-cve` failure — the reused result is re-gated against the current threshold and fails the same way.
+- Pass `--rescan` when you need a fresh answer (e.g. after an advisory was published).
+
 ---
 
 ## 6. Clean-Context Sub-Agent Verification & Bug Quarantine Protocol

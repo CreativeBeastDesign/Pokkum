@@ -9,6 +9,13 @@ don't append prose; each bullet should stay independently editable. Every
 claim below names the file/symbol/commit that proves it — verify against code
 before trusting a claim that predates the commit it cites.
 
+## Image size, base choice and scanner — 2026-12-05
+- **Base presets**: one preset names one image (`TestFixedPresetsNameDistinctImages`); static's default is `chainguard-static`; the lock ref-identity guard covers every preset (`baseimage.lookupLockedBase`).
+- **Lean base**: implicit default + default Bun layered build → `distroless-nossl` (`core.selectLeanBase`, predicted from `node_modules` before resolution; `verifyLeanBase` re-checks vendor/native/node_modules/Bun after Prepare and fails closed with `ErrBaseImageIncompatible`). Implicit vs explicit is `BaseImageOptions.PresetDefaulted`; `config.GenerateDefault` omits a default base.
+- **Layers**: dependency trees use `packager.dependencyTreeEpoch`; cached binary layers use `effortCached` (gzip Best/zstd BestCompression); cache key = encoder format + levels (`compressionEffort.cacheKey`). Packager/integration `TestMain` isolate `POKKUM_CACHE_DIR`.
+- **Scanner**: OS packages queried by source (`CatalogPackage.OSVQuery`), batch stubs hydrated (`scanner.prefetchRecords`), severity = distro urgency else CVSS v3 vector (`severityFor`, `cvss3BaseScore`); fix version per ecosystem. Matches trivy's finding count on distroless bases; severities can be stricter.
+- **Bun**: default 1.4.5 (GHSA-p268-p2w7-qr8x); DT_NEEDED glibc-only on all three targets.
+
 ## Reproducibility (vite-config injection, SvelteKit 3) — 2026-08-22
 - **Headline fix**: two builds of identical committed source used to produce
   different image digests. Root cause was upstream, not Pokkum's own code:

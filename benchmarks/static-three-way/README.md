@@ -27,7 +27,7 @@ Measured on an Apple Silicon Mac on 2026-12-05 using `trivy` and Docker Desktop,
 | Shell in the image | yes | yes | yes | no | **no** |
 | Base distribution | Debian GNU/Linux | Alpine Linux | Alpine Linux | distroless/base (Debian) | **chainguard/static** (libc-free) |
 | PID 1 Process | nginx (master) | nginx (master) | caddy | caddy | **pokkum-static** (Go) |
-| Precompressed sidecars (.br/.gz/.zst) | manual | manual | manual | manual | **automatic** (`precompressutils`) |
+| Precompressed sidecars (.br/.gz) | manual | manual | manual | manual | **automatic** (`precompressutils`) |
 | Reproducible build | no (by construction) | no (by construction) | no (by construction) | no (by construction) | **yes** |
 | SBOM / SLSA Provenance | no | no | no | no | **yes** |
 | Lines of build & server config | 24 | 24 | 18 | 21 | **0** |
@@ -50,4 +50,4 @@ Measured on an Apple Silicon Mac on 2026-12-05 using `trivy` and Docker Desktop,
 
 1. **Size reduction**: Pokkum's static container image is **~7.5 MB** (composed of a compressed Go web server + static assets on a libc-free Chainguard static base). Compared to Alpine Nginx (~65 MB), Debian Nginx (~181 MB), and even Caddy extracted onto distroless (~73 MB), this represents an **88% to 96% reduction in disk and network transfer footprint**.
 2. **Attack surface**: Traditional web server images require an underlying OS userland (`sh`, `apk`, `apt`, libc) which carries OS packages and CVE liability. Pokkum runs on `chainguard/static` with zero shell, zero package manager, and zero dynamic libraries. Extracting Caddy's static binary onto `distroless/base-debian12` gets rid of the shell and package manager too — proving that's achievable by hand — but distroless's base still carries glibc, openssl and their own CVE feed, which is why its OS package and CVE counts, while below the Alpine/Debian variants, don't reach zero the way Pokkum's chainguard/static base does.
-3. **HTTP optimizations out-of-the-box**: Pokkum automatically generates `.br`, `.gz`, and `.zst` sidecars via `precompressutils` and serves them dynamically via `pokkum-static` with ETag and RFC 9110 conditional GET revalidation, requiring zero server configuration. Every Dockerfile variant, distroless included, either serves uncompressed or leaves compression to Caddy's on-the-fly CPU cost at request time.
+3. **HTTP optimizations out-of-the-box**: Pokkum automatically generates `.br` and `.gz` sidecars via `precompressutils` and serves them dynamically via `pokkum-static` with ETag and RFC 9110 conditional GET revalidation, requiring zero server configuration. Every Dockerfile variant, distroless included, either serves uncompressed or leaves compression to Caddy's on-the-fly CPU cost at request time.

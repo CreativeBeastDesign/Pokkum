@@ -8,12 +8,42 @@ Regenerate with: make docs   (or: go run ./scripts/gen-docs)
 
 ## Build & Packaging
 
+### [Verified on-disk cache of base-image blobs](items/base-image-blob-cache.md)
+
+Base-image manifests, configs and layers are cached by sha256 under the Pokkum cache dir, shared across projects, verified on write and on every read. A warm build on an unchanged pokkum.lock makes no base-image registry requests (was 3 manifest + 14 blob GETs). --no-base-cache / POKKUM_NO_BASE_CACHE=1 opt out; POKKUM_BASE_CACHE_MAX_MB caps it (2 GiB, LRU).
+
+- Implementation:
+  - [internal/adapters/blobcacheutils/blobcacheutils.go](../internal/adapters/blobcacheutils/blobcacheutils.go)
+  - [internal/adapters/baseimage/blobcache.go](../internal/adapters/baseimage/blobcache.go)
+
 ### [Bun release checksum verification](items/bun-release-integrity.md)
 
 Every downloaded Bun release archive is checksum-verified before extraction — pinned digests for common versions, Bun's own GPG-signed SHASUMS256.txt.asc for anything else — failing closed rather than silently installing an unverifiable download.
 
 - Implementation:
   - [internal/adapters/bunruntime/resolver.go](../internal/adapters/bunruntime/resolver.go)
+
+### [Smaller cached layers, and a layer cache keyed on encoder settings](items/cached-layer-compression.md)
+
+The Bun, pokkum-init and pokkum-static layers are compressed at gzip BestCompression (Bun 1.4.4: 44.2 → 38.4 MB per platform), and the layer cache key now includes the encoder version and levels. PID-1 binaries are built with nethttpomithttp2; static builds no longer write .zst sidecars.
+
+- Implementation:
+  - [internal/adapters/packager/effort.go](../internal/adapters/packager/effort.go)
+  - [internal/adapters/layercacheutils/layercacheutils.go](../internal/adapters/layercacheutils/layercacheutils.go)
+
+### [--base chainguard is checked against its own library set](items/chainguard-base-library-check.md)
+
+Builds on cgr.dev/chainguard/glibc-dynamic verify after Prepare that nothing shipped needs a library the image lacks (it has glibc, libgcc_s and libstdc++, but no libssl or libgomp), and fail with the opt-out instead of producing an image that cannot start.
+
+- Implementation:
+  - [internal/core/leanbase.go](../internal/core/leanbase.go)
+
+### [Dependency layers no longer change with every commit](items/dependency-layer-epoch.md)
+
+node_modules, vendor and native layers take their tar timestamp from the dependency tree instead of SOURCE_DATE_EPOCH, so an app-only commit re-pushes and re-pulls only the app layers.
+
+- Implementation:
+  - [internal/adapters/packager/depepoch.go](../internal/adapters/packager/depepoch.go)
 
 ### [Hermetic build mode (--hermetic)](items/hermetic-build-mode.md)
 
@@ -22,6 +52,13 @@ Enforces real Linux network-namespace isolation for the build subprocess (no IP 
 - Flags: `--hermetic`, `--hermetic-mount-isolation`
 - Implementation:
   - [internal/core/pipeline.go](../internal/core/pipeline.go)
+
+### [Layered images order layers by volatility](items/layer-volatility-order.md)
+
+Bun, pokkum-init, then the dependency trees (vendor, node_modules, native), then the app's server, client and prerendered output, so an app-only deploy leaves the shared prefix intact.
+
+- Implementation:
+  - [internal/adapters/packager/packager.go](../internal/adapters/packager/packager.go)
 
 ### [Layered-strategy runtime hardening (stub launcher + startup attestation)](items/layered-runtime-hardening.md)
 
@@ -32,6 +69,15 @@ Two composable mitigations for stock Bun's full CLI attack surface in a layered 
   - [internal/adapters/bunexec/compiler.go](../internal/adapters/bunexec/compiler.go)
   - [internal/adapters/packager/packager.go](../internal/adapters/packager/packager.go)
 
+### [Lean distroless/base-nossl base for default Bun builds](items/lean-nossl-base.md)
+
+When `base` is unset, a default Bun build whose dependency trees need only glibc gets distroless/base-nossl-debian12 — about 9 MB smaller and without OpenSSL, the source of the default base's only HIGH CVE.
+
+- Flags: `--base`, `base`
+- Implementation:
+  - [internal/core/leanbase.go](../internal/core/leanbase.go)
+  - [internal/adapters/nativeinspect/sharedlibs.go](../internal/adapters/nativeinspect/sharedlibs.go)
+
 ### [Zero-dependency multi-arch OCI compilation](items/multi-arch-oci-compilation.md)
 
 Compiles a SvelteKit project straight into a multi-arch (linux/amd64, linux/arm64) OCI image with no Docker daemon or buildkit, using the project's configured adapter — or injecting one virtually into .pokkum/vite.config.ts when its two preconditions hold.
@@ -41,6 +87,29 @@ Compiles a SvelteKit project straight into a multi-arch (linux/amd64, linux/arm6
   - [internal/core/pipeline.go](../internal/core/pipeline.go)
   - [internal/adapters/bunexec/compiler.go](../internal/adapters/bunexec/compiler.go)
   - [internal/adapters/packager/packager.go](../internal/adapters/packager/packager.go)
+
+### [node_modules JavaScript nothing can load is left out](items/node-modules-unreachable-prune.md)
+
+For packages with an exports map, .js/.cjs/.mjs/.ts files that no entry point, static or deep import, app-output import or file-name mention reaches are left out of /app/node_modules (date-fns' CDN bundles: -5.5 MB in the benchmark app). --no-prune-unreachable keeps them.
+
+- Implementation:
+  - [internal/adapters/pruneutils/unreachable.go](../internal/adapters/pruneutils/unreachable.go)
+  - [internal/adapters/packager/packager.go](../internal/adapters/packager/packager.go)
+
+### [Faster readiness and conditional requests in the PID-1 binaries](items/pid1-request-path.md)
+
+pokkum-init probes the app's readiness endpoint every 150 ms until the first success (then each second) over one reused connection. pokkum-static answers a matching If-None-Match from a startup file index and its ETag cache without opening the file (about 30 µs to under 1 µs per 304).
+
+- Implementation:
+  - [supervisor/cmd/pokkum-init/probe.go](../supervisor/cmd/pokkum-init/probe.go)
+  - [supervisor/cmd/pokkum-static/server.go](../supervisor/cmd/pokkum-static/server.go)
+
+### [Precompressed sidecars only when they save enough; .zst opt-in](items/precompress-min-saving.md)
+
+.gz/.br sidecars are written only when they save at least 1 KB and 10%; a sidecar from an earlier, compressible version of a file is removed. .zst sidecars for --strategy=static return with --precompress-zstd.
+
+- Implementation:
+  - [internal/adapters/precompressutils/precompressutils.go](../internal/adapters/precompressutils/precompressutils.go)
 
 ### [Registry push throughput, tagging, and composite remote-cache](items/registry-push-and-cache.md)
 
@@ -100,6 +169,14 @@ Targets a distroless-node base and execs adapter-node output directly under /nod
 --allow-secret-pattern is a global regex; an inline pokkum:allow-secret comment gives a known-safe line the scoped exemption it actually needs.
 
 - Flags: `--allow-secret-pattern`
+
+### [Source maps as an OCI referrer](items/source-maps-oci-referrer.md)
+
+Layered images no longer ship the server's *.map files (unless --sourcemap). They are archived reproducibly to .pokkum/sourcemaps/server-sourcemaps.tar.gz and, on push, attached to the image digest as an OCI 1.1 referrer (artifactType application/vnd.pokkum.sourcemaps.v1.tar+gzip).
+
+- Implementation:
+  - [internal/core/sourcemaps.go](../internal/core/sourcemaps.go)
+  - [internal/adapters/registry/referrer.go](../internal/adapters/registry/referrer.go)
 
 ### [--strategy=static](items/strategy-static.md)
 
@@ -358,6 +435,15 @@ Stock base presets are verified via keyless Sigstore by default; custom bases vi
   - [internal/adapters/baseimage/resolver.go](../internal/adapters/baseimage/resolver.go)
   - [internal/adapters/sigstore/verifier.go](../internal/adapters/sigstore/verifier.go)
 
+### [Dedicated chainguard-static base image preset](items/chainguard-static-preset.md)
+
+Give --strategy=static its own base-image preset so it stops sharing a pokkum.lock slot with an explicit chainguard glibc-dynamic --base build.
+
+- Implementation:
+  - [internal/ports/baseimage.go](../internal/ports/baseimage.go)
+  - [internal/adapters/baseimage/resolver.go](../internal/adapters/baseimage/resolver.go)
+  - [internal/adapters/baseimage/lockkey_test.go](../internal/adapters/baseimage/lockkey_test.go)
+
 ### [Composition-root refactor for verifier injection](items/composition-root-verifier-injection.md)
 
 cmd/pokkum now injects verifiers at every construction site instead of adapters building their own defaults, closing an empty-by-construction adapter-to-adapter import allowlist.
@@ -375,6 +461,19 @@ Give every custom --base reference its own pokkum.lock slot instead of sharing o
   - [internal/adapters/baseimage/resolver.go](../internal/adapters/baseimage/resolver.go)
   - [internal/adapters/lockfileutils/lockfile.go](../internal/adapters/lockfileutils/lockfile.go)
   - [cmd/pokkum/base.go](../cmd/pokkum/base.go)
+
+### [CVE gate counts only fixable findings; base-image scans can be reused locally](items/cve-gate-fixable-only-and-scan-reuse.md)
+
+`--fail-on-cve` gates only on findings that have a fix (like `trivy --ignore-unfixed`, `--fail-on-unfixed` restores strict), and a local build may reuse a recorded base-image scan whose inputs are unchanged and that is under 24 h old.
+
+- Flags: `--fail-on-cve`, `--fail-on-unfixed`, `--reuse-scan`, `--rescan`
+- Implementation:
+  - [internal/ports/scanner.go](../internal/ports/scanner.go)
+  - [internal/adapters/scanner/adapter.go](../internal/adapters/scanner/adapter.go)
+  - [internal/adapters/scanner/record.go](../internal/adapters/scanner/record.go)
+  - [internal/core/scanreuse.go](../internal/core/scanreuse.go)
+  - [internal/core/pipeline.go](../internal/core/pipeline.go)
+  - [cmd/pokkum/scanreuse.go](../cmd/pokkum/scanreuse.go)
 
 ### [Embedded PID-1 binaries brought under CI attestation](items/embedded-pid1-attestation-coverage.md)
 
@@ -475,6 +574,15 @@ The generated SBOM now catalogues the base image's dpkg/apk packages with correc
   - [internal/adapters/sbom/os_packages_test.go](../internal/adapters/sbom/os_packages_test.go)
   - [internal/adapters/scannerutils/scannerutils.go](../internal/adapters/scannerutils/scannerutils.go)
 
+### [Image scanner finds Debian/Alpine library CVEs and rates them](items/scanner-distro-source-packages.md)
+
+`pokkum scan` and the build's base-image CVE gate query OS packages under their source package, hydrate OSV's batch stubs, and score CVSS vectors — matching trivy's findings on distroless bases.
+
+- Implementation:
+  - [internal/adapters/scanner/osvrecord.go](../internal/adapters/scanner/osvrecord.go)
+  - [internal/adapters/scanner/adapter.go](../internal/adapters/scanner/adapter.go)
+  - [internal/adapters/scannerutils/scannerutils.go](../internal/adapters/scannerutils/scannerutils.go)
+
 ### [Secret-inlining guard (secretguard)](items/secret-inlining-guard.md)
 
 Regex-based build-time scan over both pre-build source and packaged build output, catching secrets baked in by build-time dependencies as well as the project's own source.
@@ -517,15 +625,23 @@ Change the base-image trusted-root field from a file path to bytes so all three 
 - Images whose only output is a local tarball carry no annotations at all, so this path cannot help them — see [Tarball output silently drops every OCI annotation](items/tarball-output-drops-annotations.md). ([pokkum verify doesn't reproduce the asset-overlay layer](items/asset-overlay-verify-gap.md))
 - A monorepo member whose dependencies are hoisted to the workspace root has no local `node_modules`, so Pokkum runs `bun install` there on every build; bun resolves the workspace and the install is a fast no-op, but it is an install nonetheless. ([Install the project's dependencies when a checkout has none](items/auto-install-project-dependencies.md))
 - A stale but present `node_modules` (a dependency added to `package.json` but not installed) is deliberately not detected; the build fails with Vite's own unresolved-import error, as it would outside Pokkum. ([Install the project's dependencies when a checkout has none](items/auto-install-project-dependencies.md))
+- Base signature verification still fetches the mutable .sig tag every build. ([Verified on-disk cache of base-image blobs](items/base-image-blob-cache.md))
 - Breaking: base.name moves from the pinned digest form back to the upstream tag for builds that had a lockfile, so every image digest changes once. `pokkum verify` against an image built before this change correctly reports a mismatch. ([base.name annotation varied with local build state](items/base-name-annotation-varied-with-build-state.md))
 - The fix was itself silently undermined until 81a6fb6: Go's default -buildvcs stamping made the pokkum-init/pokkum-static binaries' own content change every commit regardless of the tar-timestamp pin, so the two layers containing them kept churning anyway — the same failure class (build metadata leaking into a content-addressed artifact) as the first bug, a second independent source of it in the identical layers. Closed with -buildvcs=false on both embedded-binary build targets; the main CLI build deliberately keeps VCS stamping since it wants version reporting. ([Bun/supervisor layer diffID stability, pinned twice](items/bun-layer-diffid-stability.md))
 - This was a real bug, not a missing assertion: writing the stability test found the diffID derived its tar timestamp from SOURCE_DATE_EPOCH, which changes every commit, actively inverting what was supposed to be the single biggest fleet-wide size lever (fixed 1675d4c). ([Bun/supervisor layer diffID stability, pinned twice](items/bun-layer-diffid-stability.md))
 - PB-2's first-contact gap is a stated, permanent limitation, not an open TODO: the very first resolve of a genuinely new, unlisted (version, target) on a fresh cache has no independent trust anchor beyond the GPG-signed manifest itself — GitHub's Releases API shares the same trust root as the download host and exposes no per-asset digests, so it adds no real signal. Re-running scripts/pin-bun-checksums periodically narrows this; nothing closes it fully. ([Bun release checksum verification](items/bun-release-integrity.md))
+- First build after upgrading recompresses the Bun layer once (about 3.5 s per platform); later builds hit the cache. ([Smaller cached layers, and a layer cache keyed on encoder settings](items/cached-layer-compression.md))
+- The timestamp hashes paths and sizes only, so an edit that changes no size anywhere in the tree keeps the old time (the layer bytes still change). ([Dependency layers no longer change with every commit](items/dependency-layer-epoch.md))
 - --hermetic-mount-isolation's docker.sock mask has an honest residual gap: the sandboxed process retains CAP_SYS_ADMIN in its own namespace (the capability that created the mask), so a sufficiently sophisticated dependency aware of the mechanism could in principle umount() it. Closing this needs capset(2) to drop the capability before the final exec — not attempted. ([Hermetic build mode (--hermetic)](items/hermetic-build-mode.md))
 - Requires cached base image resolution, pre-populated node_modules/, and a pre-cached Bun binary — fails closed rather than downloading, so a cold cache cannot hermetic-build. ([Hermetic build mode (--hermetic)](items/hermetic-build-mode.md))
 - Startup attestation only exists for --strategy=layered; --strategy=exe and --strategy=static don't attest. ([Layered-strategy runtime hardening (stub launcher + startup attestation)](items/layered-runtime-hardening.md))
 - The attested root set lives in two places that cannot share a value: ports.AttestationRoots and pokkum-init's hand-copied attestRoots (the supervisor must not import ports). Adding /app/node_modules to the packager's manifest without updating the mirror made every layered image exit 125 at startup, with the full test suite green — the build hashed 11762 files while the runtime could find 509. Both lists now carry node_modules, and TestAttestationRoots_MatchSupervisorMirror parses the supervisor's declaration with go/ast and fails on any divergence; TestAttestation_StampedDigestMatchesImageFilesystem re-derives the digest by replaying a real built image's layers rather than from the packager's own directory table, which had the same omission and so agreed with the bug. ([Layered-strategy runtime hardening (stub launcher + startup attestation)](items/layered-runtime-hardening.md))
+- A production dependency with a prebuilt for another OS on the build host (sharp on a Mac) keeps cc-debian12, because the Linux counterpart's needs cannot be checked from that host — even when that counterpart would have been fine. ([Lean distroless/base-nossl base for default Bun builds](items/lean-nossl-base.md))
+- Applies only to the pinned default Bun version without `--bun-binary` or a stub launcher, and never to offline/hermetic builds; anything else keeps cc-debian12. ([Lean distroless/base-nossl base for default Bun builds](items/lean-nossl-base.md))
+- Libraries loaded with dlopen at runtime (Bun FFI) are invisible to the check; such projects should set `base: distroless`. ([Lean distroless/base-nossl base for default Bun builds](items/lean-nossl-base.md))
 - Zero-config injection writes a transformed vite config one directory deeper (.pokkum/<viteConfigName>); __dirname/import.meta.url-derived paths and Vite's root/envDir/publicDir/build.outDir are corrected for this, but any new relative-path construct added to a future SvelteKit/Vite release needs the same audit before it can be assumed safe. ([Zero-dependency multi-arch OCI compilation](items/multi-arch-oci-compilation.md))
+- A file loaded only through a name built at runtime from fragments (no literal file name anywhere) would be missed; the computed-require rule catches the common forms. --no-prune-unreachable is the escape hatch. ([node_modules JavaScript nothing can load is left out](items/node-modules-unreachable-prune.md))
+- Packages without an exports map, or with a computed require()/import(), are left whole. ([node_modules JavaScript nothing can load is left out](items/node-modules-unreachable-prune.md))
 - Safety rests on freshness detection being correct. A source genuinely modified mid-build would be recompressed by a later platform while an earlier one tars; that does not happen in a normal build, and is stated in the code rather than assumed away. ([Concurrent per-platform builds race on precompressed sidecars](items/precompress-fanout-race.md))
 - The race has no reproducing test. Four designs were tried; the vulnerable window is roughly one syscall wide and `-race` is blind to a filesystem-mediated race. The guard is instead the freshness test — if later passes ever start rewriting again the ordering argument collapses and it fails, verified 12/12 against the reverted fix. ([Concurrent per-platform builds race on precompressed sidecars](items/precompress-fanout-race.md))
 - A remote-cache hit skips VerifyBaseImage/native inspection by design (the base digest is already bound into the cache key), but the cache-verify key chain never reads req.Signing.PublicKeyPEM, so a build signed via --signing-key alone doesn't automatically make its own cache entries independently verifiable — falls through to a full rebuild rather than failing fast with a clear story (tracked in Serena mem:open_decisions, not this file's scope). ([Registry push throughput, tagging, and composite remote-cache](items/registry-push-and-cache.md))
@@ -542,6 +658,8 @@ Change the base-image trusted-root field from a file path to bytes so all three 
 - Correction to the source docs: Roadmap.md and Feature-list.md both still read, at the time of this migration, as if no automated boot smoke test existed for this runtime. That is stale — TestRuntimeSmoke_NodeRuntime_BootsAndServes (tests/integration/runtime_smoke_node_test.go) shipped in e918c52 and also asserts the *absence* of a Bun layer two independent ways, so it is real coverage, not a manual one-off. ([--runtime=node, the second runtime dimension](items/runtime-node.md))
 - Node-core CVEs are unqueryable: distroless-node ships Node outside dpkg, invisible to the OS-package scanner, and the zero-dependency scanner has no Node-core ecosystem entry to query against OSV.dev. ([--runtime=node, the second runtime dimension](items/runtime-node.md))
 - pokkum dev, pokkum resolve/apply, and standalone pokkum scan have zero runtime awareness — verified: no RuntimeNode reference anywhere in cmd/pokkum/dev.go, k8s.go, or scan.go. ([--runtime=node, the second runtime dimension](items/runtime-node.md))
+- A registry without the OCI 1.1 Referrers API keeps the local archive only; there is no tag fallback. ([Source maps as an OCI referrer](items/source-maps-oci-referrer.md))
+- No Sentry upload of its own: an error tracker or a CI step fetches the referrer by the image digest. ([Source maps as an OCI referrer](items/source-maps-oci-referrer.md))
 - Conditional GET (If-None-Match -> 304) was missing until 61fd873 (finding 12) — every request re-downloaded the full body even when the client already held the current copy. ([--strategy=static](items/strategy-static.md))
 - Had never worked in any prior release before 2026-08-19: both HTTP servers bound no Addr and silently fell back to port 80 (finding 2, fixed 8306d37); Preflight rejected every real adapter-static project because it hard-coded a bun/node adapter check (finding 3); real prerendered output nests under pages/dependencies/data while the code assumed a flat tree (finding 4); there was no <path>.html fallback so every non-root prerendered route 404'd (finding 7); and the embedded pokkum-static blob was gitignored and absent from every CI job and released binary until 5693980 (finding 6). All fixed in 1c33509/5693980, proven against a real @sveltejs/adapter-static fixture rather than the synthetic mock that had been encoding the same wrong flat-tree assumption. ([--strategy=static](items/strategy-static.md))
 - Its own Cache-Control contract (immutable /_app/immutable, no-cache version.json/prerendered HTML) is genuinely tested here (server_test.go, integration_test.go) — see [Cache-Control contract, tested](items/cache-control-contract.md) for why the layered/exe strategies don't have the equivalent. ([--strategy=static](items/strategy-static.md))
@@ -613,8 +731,12 @@ Change the base-image trusted-root field from a file path to bytes so all three 
 - Escrow-mirror pulls are digest-pinned against pokkum.lock's recorded digest; a mirror tag retargeted to different content fails closed rather than silently serving stale-pin content. ([Base image escrow / mirroring](items/base-image-escrow-mirroring.md))
 - Every custom `--base` reference currently shares one lockfile slot rather than getting its own — see [Per-ref pokkum.lock slot for custom --base images](items/custom-base-lock-slot.md). ([Base image lockfile (pokkum.lock) and audit (pokkum base check)](items/base-image-lockfile.md))
 - Keyless verification requires the operator to supply `--keyless-identity`/`--keyless-issuer` explicitly and refuses outright before any network I/O if keyless material is present with no configured identity — it does not trust anything derived from the certificate under verification (a prior version did, and that path was dead code). ([Base image signature verification](items/base-image-signature-verification.md))
+- An existing lockfile keeps its old `chainguard` entry; a static project re-pins under `chainguard-static` on its next build (one registry resolve, no manual step). ([Dedicated chainguard-static base image preset](items/chainguard-static-preset.md))
 - Deleting the implicit defaults exposed two latent fail-opens in provenance verification (see [Remove shared placeholder trust-anchor fallback](items/placeholder-pubkey-fallback-removed.md)) that were previously unreachable, not previously safe. ([Composition-root refactor for verifier injection](items/composition-root-verifier-injection.md))
 - The bug was an interop assumption about cosign's own wire format encoded in a code comment and never checked against cosign's actual source — the attestation layer now writes `dev.cosignproject.cosign/signature: ""` to match cosign's convention exactly. ([cosign verify-attestation interop fix](items/cosign-attestation-interop.md))
+- An SBOM failure that lands after publish completed still fails the build, but the image is already published (and for a push, without its SBOM attached). ([CVE gate counts only fixable findings; base-image scans can be reused locally](items/cve-gate-fixable-only-and-scan-reuse.md))
+- Reuse is keyed by base digest, so `--update-base` with an unchanged digest keeps the record; any other re-pin drops it. ([CVE gate counts only fixable findings; base-image scans can be reused locally](items/cve-gate-fixable-only-and-scan-reuse.md))
+- The fixable/unfixed split is written by a second lock write (`ScanRecordStore`), not by `RecordScanResult`; if that write fails, the next offline build falls back to the strict gate. ([CVE gate counts only fixable findings; base-image scans can be reused locally](items/cve-gate-fixable-only-and-scan-reuse.md))
 - The two embedded blobs are gitignored build artifacts (only `.gitkeep` is tracked), so `make check-embedded-blobs` guards local working-tree staleness specifically — CI itself is structurally safe since it always rebuilds both blobs from the checked-out commit before any test runs. ([Embedded PID-1 binaries brought under CI attestation](items/embedded-pid1-attestation-coverage.md))
 - This closes the gap described in the finding, not a hypothetical: for a supply-chain tool, the one component that had been running as PID 1 in every produced image, outside the CLI's own SLSA-attested build, was the sharpest edge found during that run. ([Embedded PID-1 binaries brought under CI attestation](items/embedded-pid1-attestation-coverage.md))
 - The `bun build --compile` gap in this list is now closed: `tests/integration/exe_secret_scan_real_bun_test.go` runs a real exe-strategy `core.Build` with the real compiler and the real secretguard adapter — a combination no prior test wired together — planting the secret via a Vite `define` so the source tree on disk is genuinely clean and only the bun-produced bundle carries it. A precision mirror proves an unmodified fixture still publishes. ([`--strategy=exe` secret-scanning gap](items/exe-secret-scan-gap.md))
@@ -636,6 +758,9 @@ Change the base-image trusted-root field from a file path to bytes so all three 
 - 49 of the 50 remaining listed-but-not-shipped npm packages are cross-platform optional stubs (@esbuild/darwin-x64 and similar). Narrowing them to the host's GOOS/GOARCH would make the SBOM's content depend on which machine ran the build, violating bit-for-bit reproducibility to fix a reporting nit — a deliberate trade-off, not an oversight. ([SBOM coverage for base-image OS packages](items/sbom-os-package-coverage.md))
 - Dependency scope is undeterminable for pnpm lockfiles and for a bun.lock with no workspaces object; those projects keep the pre-existing behaviour of listing every package. ([SBOM coverage for base-image OS packages](items/sbom-os-package-coverage.md))
 - OS-package purls assume one distro identity per build (the resolved base image's own os-release, or a debian/alpine fallback); a hypothetical base whose platforms genuinely disagree on distro would have the first-encountered platform's distro win for namespacing every OS purl, not per-platform namespaces. ([SBOM coverage for base-image OS packages](items/sbom-os-package-coverage.md))
+- Each distinct advisory costs one extra OSV request per process (eight in parallel); a failed fetch marks the scan incomplete. ([Image scanner finds Debian/Alpine library CVEs and rates them](items/scanner-distro-source-packages.md))
+- Records carrying only CVSS v2 or v4 vectors fall back to a `medium` rating. ([Image scanner finds Debian/Alpine library CVEs and rates them](items/scanner-distro-source-packages.md))
+- Where Debian has not assigned an urgency, severity comes from the record's CVSS v3 vector (NVD-style), which can rank unfixed glibc/openssl CVEs HIGH or CRITICAL where trivy's vendor consensus says LOW/MEDIUM — so an opt-in `--fail-on-cve` gate on a Debian base is stricter than trivy. ([Image scanner finds Debian/Alpine library CVEs and rates them](items/scanner-distro-source-packages.md))
 - A file too large or unreadable to scan fails the build (ErrSecretScanIncomplete) rather than silently reporting a clean pass. ([Secret-inlining guard (secretguard)](items/secret-inlining-guard.md))
 - Five fixed regex patterns only (private key headers, AWS access keys, GitHub PATs, Google API keys, generic password/secret/token assignments) — not Shannon-entropy analysis. An entropy-based scan for arbitrary high-randomness strings was the original design language but was never built. ([Secret-inlining guard (secretguard)](items/secret-inlining-guard.md))
 - See [--strategy=exe secret-scanning gap](items/exe-secret-scan-gap.md) for the one strategy this does not cover. ([Secret-inlining guard (secretguard)](items/secret-inlining-guard.md))

@@ -58,7 +58,6 @@ Regenerate with: make docs   (or: go run ./scripts/gen-docs)
 | [Vendoring a third-party OS binary into the image (Typst, pandoc, ffmpeg)](items/extra-os-binaries.md) | A SvelteKit app shelling out to a real CLI tool currently needs a hand-built custom base and a separate buildx pipeline, which undercuts the zero-Dockerfile pitch for that whole class of app. | feature | awaiting-decision |
 | [build.extra_paths — ship project directories beyond the adapter's output](items/extra-project-paths.md) | Only the adapter's `build/` output enters the image, so a project reading templates, fonts or seed data off disk has to smuggle them in via a postbuild copy. | feature | open |
 | [Registry-specific error surfacing](items/registry-error-surfacing.md) | Translate GAR/Harbor project-path errors and Docker Hub anonymous-pull rate limits into a readable, specific message instead of a generic push/pull failure. | dx | open |
-| [Source maps as an OCI referrer](items/source-maps-oci-referrer.md) | Strip source maps from the shipped image and attach them as a digest-keyed OCI referrer artifact, so Sentry release tagging works without shipping maps to production. | feature | open |
 
 ### Developer Experience
 
@@ -88,7 +87,6 @@ Regenerate with: make docs   (or: go run ./scripts/gen-docs)
 
 | Title | Summary | Kind | Status |
 | --- | --- | --- | --- |
-| [Dedicated chainguard-static base image preset](items/chainguard-static-preset.md) | Give --strategy=static its own base-image preset so it stops sharing a pokkum.lock slot with an explicit chainguard glibc-dynamic --base build. | hardening | open |
 | [Lifecycle-script execution provenance](items/lifecycle-script-provenance.md) | Record which packages actually ran install-time lifecycle scripts during the build as a provenance field. | feature | open |
 | [Native addon (.node binary) provenance](items/native-addon-provenance.md) | Hash and record prebuilt native addon binaries in provenance instead of leaving them outside the SBOM/SLSA story entirely. | feature | open |
 | [Node-core CVE lookup for --runtime=node](items/node-cve-lookup.md) | Decide whether to add an OSV Node-core ecosystem query path, or document the gap and leave base-image CVE posture to the operator. | feature | open |

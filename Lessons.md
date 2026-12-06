@@ -2853,3 +2853,94 @@ The guard is the part worth copying: a workflow test reads the recommendation ou
 **Where:** `internal/adapters/secretguard/credential_formats_test.go`
 **Fix:** the two blocked shapes are assembled at runtime (`"xoxb-" + "111111111111-" + …`), so the literal never appears at rest while the rule under test sees the identical string. Coverage unchanged; only the bytes in the repository differ. Push protection scans every commit in a push, so the already-made commit had to be replayed rather than fixed on top — captured from the reflog and re-committed with identical messages and file groupings, the only difference being the fixtures.
 **Preventative rule:** A test that needs a credential-shaped specimen should assemble it at runtime rather than embed it. This is not only about scanners: a literal that looks live invites a reader to treat it as a leak, and a repository is the one place such a value can do real damage. Corollary for history: a secret in an unpushed commit must be removed from that commit, never merely deleted in a later one.
+
+## 2026-12-05 — Two chainguard images shared one `pokkum.lock` slot, and the identity guard skipped fixed presets
+
+**Category:** cache-key / lock-key granularity
+**Root cause:** `--strategy=static` used the `chainguard` preset with a `Ref` override (`cgr.dev/chainguard/static`), while `--hardened` SSR used the same preset for `cgr.dev/chainguard/glibc-dynamic`. Both read and wrote the `chainguard` lock slot. `pokkum base update` resolved the slot to glibc-dynamic, and the next static build used it: 8.2 → 16.0 MB, 3 → 7 OS packages, labels still saying "chainguard/static". `lookupLockedBase` did check the entry's recorded ref against the request, but only for `custom` presets, on the stated assumption that a fixed preset names exactly one image. The `StaticBaseRef` doc comment described this exact collision for distroless; the roadmap item to fix it had been deferred on the belief that the guard covered it.
+**Where:** `internal/adapters/baseimage/resolver.go` `lookupLockedBase`; `cmd/pokkum/build.go` static default; `internal/ports/baseimage.go`
+**Fix:** the static default is its own preset, `chainguard-static`. The identity guard now applies to every preset, so a slot recording a different ref is never trusted. `TestFixedPresetsNameDistinctImages` pins one image per preset, and `TestResolve_FixedPresetSlotNotTrustedWhenRefDiffers` was shown red with the custom-only guard restored.
+**Preventative rule:** A guard that checks a cache or lock entry's identity must run on every slot, not only on the one where the collision was first seen. "This category can only ever hold one value" is a claim the guard exists to verify, not a reason to skip it. A `Ref` override on a fixed preset breaks that claim invisibly. See `mem:self_review_checklist` row 38.
+
+## 2026-12-05 — Dependency layers were stamped with the commit time, so every commit re-pushed node_modules
+
+**Category:** determinism / build-input leakage
+**Root cause:** `/app/node_modules`, `/app/vendor` and `/app/native` were tarred with `ts`, derived from `SOURCE_DATE_EPOCH` (the commit time). Their content is fixed by the lockfile, not the commit, so a one-line app change produced new diffIDs for the whole dependency tree. Every deploy re-uploaded and re-pulled it. 1675d4c fixed the same thing for the Bun, init and static layers and left these in place.
+**Where:** `internal/adapters/packager/packager.go` (dependency layer builds); new `depepoch.go`
+**Fix:** `dependencyTreeEpoch` derives the timestamp from the tree itself: the relative path and size of every regular file, exactly what survives into the layer. It is mapped into 1970–2004, so it cannot be mistaken for a build time, and it still moves when dependencies change, which keeps mtime-based ETags honest. `TestDependencyLayers_DiffIDStableAcrossSourceDateEpoch` was shown red with `ts` restored.
+**Preventative rule:** When fixing a knob-leakage bug in one artifact, enumerate every sibling artifact built with the same knob and decide each on what determines its bytes. A fix scoped to the artifact that was reported leaves the class in place. See `mem:self_review_checklist` row 31.
+
+## 2026-12-05 — The layer cache key omitted compression settings, and the packager goldens read the developer's real cache
+
+**Category:** cache-key / test hermeticity
+**Root cause:**
+1. `layercacheutils.ComputeKey` covered path, content, platform and algorithm, but not the encoder version or level. A klauspost upgrade, or a level change, kept serving blobs written by the old encoder, so an image's digest depended on what was in the cache.
+2. The first fix added the klauspost version and a hand-bumped `LayerFormatRevision`. Re-recording the goldens then exposed a second problem: the packager and integration tests never isolated `POKKUM_CACHE_DIR`. With the level reverted, `TestGoldenImageDigests` still produced the new digest, because the warm cache answered. The goldens could not see any change to how a cached layer is written.
+**Where:** `internal/adapters/layercacheutils/layercacheutils.go` `ComputeKey`; `internal/adapters/packager/effort.go` `cacheKey`; `internal/adapters/packager/helper_test.go` and `tests/integration/harness_test.go` `TestMain`
+**Fix:**
+- The key hashes the encoder format (layer-format revision plus the klauspost version from build info), and `compressionEffort.cacheKey` hashes in the actual gzip and zstd levels. A level change can no longer reuse a blob, with or without a revision bump.
+- Both `TestMain`s point `POKKUM_CACHE_DIR` at a temp dir.
+- Proof: with the level set back to BestSpeed, the previous golden digests pass exactly; with BestCompression they fail. That shows the level is the only change.
+**Preventative rule:**
+- A content cache's key must include every parameter of the transformation that produced the bytes, derived from the code that applies it rather than from a constant someone must remember to bump.
+- Any test asserting bytes must isolate every process-global cache on its path, or a warm developer cache silently turns it into a test of the cache.
+See `mem:self_review_checklist` row 28.
+
+## 2026-12-05 — `pokkum init` wrote the default base explicitly, turning a default into an opt-out
+
+**Category:** generated-config / defaults
+**Root cause:** `config.GenerateDefault` wrote `base: distroless` into every generated `.pokkum.yaml`. Explicit and implicit configuration were indistinguishable until the lean nossl base made the build treat "you asked for distroless" differently from "you took the default". Every `init`-ed project would then have opted itself out of the lean base. A static-strategy project would have built on cc instead of chainguard/static, because the explicit value overrode the strategy-aware default.
+**Where:** `internal/adapters/config/config.go` `GenerateDefault`; `internal/core/model.go` `BaseImageOptions.PresetDefaulted`
+**Fix:** `init` leaves `base` empty when the analysis picked the default. `Normalize` records `PresetDefaulted` only when the preset was implicit.
+**Preventative rule:** A generator that writes a default value out literally freezes today's default into the user's file and turns it into an explicit choice. That disables every smarter or strategy-aware default the tool adds later. Generated config should omit values equal to the default unless the user chose them. See `mem:self_review_checklist` row 76.
+
+## 2026-12-05 — The image scanner could not see Debian library CVEs, and rated every Debian finding "medium"
+
+**Category:** test-fixture-fidelity / external API shape
+**Root cause:** Four defects in `internal/adapters/scanner`. Each one hid the others, and the test mock encoded all four:
+1. **Binary vs source package.** OSV keys Debian and Alpine advisories by source package (`openssl`); the scanner queried binary names (`libssl3`). A miss returns an empty result, not an error, so the HIGH libssl3 CVE that trivy reported on `distroless/cc-debian12` was invisible.
+2. **`querybatch` returns stubs.** The batch endpoint returns only `{id, modified}`, so severity, affected ranges and summary were never read. Every finding fell through to `parseOSVSeverity`'s "medium" default with no fixed version. That fallback was the branch doing all the work (row 71).
+3. **CVSS is a vector.** OSV stores `CVSS:3.1/AV:N/...`, but the code parsed `Score` as a float, which never matched.
+4. **Fix version from the wrong release.** `extractFixedVersion` matched on package name only, so a Debian 12 package was given Debian 13's fix.
+`TestScanner_OSVBatchQueryMock` returned full records keyed by the binary name, the shape the code assumed, so it passed throughout.
+**Where:** `internal/adapters/scanner/adapter.go` (`scanImageOrTarball`, `queryOSVBatch`, `extractFixedVersion`); new `osvrecord.go`; `internal/adapters/scannerutils/scannerutils.go` (`CatalogPackage.OSVQuery`, dpkg `Source: x (ver)`)
+**Fix:**
+- OS packages are queried under their source name and source version, and findings are still reported against the binary.
+- Batch stubs are hydrated from `GET /v1/vulns/{id}` in parallel, memoised per process. A failed fetch makes the scan incomplete rather than guessed.
+- CVSS v3 vectors are scored per the FIRST spec. Debian's own urgency wins where it is assigned, as in trivy.
+- Fixed versions match the query's ecosystem.
+- Live result on `cc-debian12`: 83 findings (trivy 81); on `base-nossl-debian12`: 34 (trivy 34).
+- `TestScanImage_DebianLibraryFoundViaSourcePackage` uses a mock shaped like the real API (source-keyed, stub batch). It was shown red with each of the first three fixes reverted in turn.
+**Remaining difference, recorded rather than hidden:** where Debian has not assigned an urgency, Pokkum uses the NVD-style CVSS in the OSV record. trivy uses a vendor consensus that OSV does not expose. So Pokkum rates some unfixed glibc and openssl CVEs HIGH or CRITICAL where trivy says LOW or MEDIUM. Opt-in `--fail-on-cve` gates on Debian bases are now stricter than before. They were previously inert for OS packages, because nothing could rank above medium.
+**Preventative rule:** A mock of an external API must reproduce the API's real response shape: the key it is indexed by, and what each endpoint actually omits. Take that shape from a recorded live response, not from the code under test. The mock and the client were written from the same mental model, so they agreed while both were wrong. Before trusting a scanner, scan one artifact with a known finding and compare against an independent tool. See `mem:self_review_checklist` rows 50 and 71.
+
+## 2026-12-05 — The lean-base prediction had five gaps that its unit tests could not see
+
+**Category:** guard-scope / seam-untested
+**Root cause:** A fresh adversarial review of the lean-base change found that each half was tested on its own, but the conditions around them were not:
+1. Explicitly choosing `base: distroless-nossl` skipped verification, because `verifyLeanBase` keyed on "Pokkum picked it" rather than "the image ships on it".
+2. The switch ignored offline/hermetic mode, so a project whose committed lock pins only `distroless` would fail with "base is not locked" after upgrading.
+3. The prediction walked the host's whole `node_modules`. On a Mac that holds Mach-O prebuilds: `sharp-darwin` hides `sharp-linux`'s libstdc++ need, and the build that used to succeed stops after Prepare. The first fix, refusing on any foreign binary, would have blocked every Vite project on a Mac because of the dev-only `@rollup/rollup-darwin-arm64`.
+4. The post-Prepare check walked `vendor/` and `native/` but not the rest of the output tree.
+5. No test drove `core.Build`, so deleting the check from the pipeline left everything green. Writing that test found that the post-Prepare check drops roots that don't exist, which the mock's fake Bun path relied on.
+**Where:** `internal/core/leanbase.go` (`selectLeanBase`, `leanBaseEligible`, `verifyLeanBase`, new `productionPackageDirs`); `internal/core/pipeline.go`; `internal/adapters/nativeinspect/sharedlibs.go` (`ForeignNativeBinaries`)
+**Fix:**
+- Verification runs whenever the build ships on nossl, whoever chose it.
+- Offline and hermetic builds never switch base.
+- The prediction inspects only the production dependency closure, and refuses when it contains another OS's prebuild. `fsevents` is exempt.
+- The post-Prepare check walks the whole output tree.
+- `TestBuild_LeanBaseVerifiedAfterPrepare` drives `Build` with a real Bun file.
+- Each fix was shown red when reverted. The benchmark app on macOS still goes lean (152.3 → 143.4 MB).
+**Preventative rule:**
+- A safety check keyed on *how* a state was reached ("we chose it") must instead be keyed on the state itself ("it ships on this base"), or the other route skips it.
+- A prediction made from the host must be scoped to what the target build actually ships (production closure, target OS), and every mode that restricts resolution (offline, hermetic, lock-only) must be checked against it.
+- When the guard lives in the pipeline, test it through the pipeline.
+See `mem:self_review_checklist` row 27.
+
+## 2026-12-06 — A sidecar for older content survived when the new content stopped compressing
+
+**Category:** stale-derived-output
+**Root cause:** `precompressutils.writeSidecar` decided "no sidecar" by returning early when the compressed output was not smaller. That is correct for a first build. If a source file was overwritten in place with content that no longer compressed, the `.gz`/`.br` from the previous content stayed on disk. The staleness check regenerated it and then dropped the result, so the old sidecar was still packaged and served to compressed clients, while uncompressed clients got the new bytes. Found while adding the 1 KB / 10% minimum-saving rule, whose test overwrote a compressible file with noise.
+**Where:** `internal/adapters/precompressutils/precompressutils.go` (`writeSidecar`)
+**Fix:** Every path that decides not to write a sidecar removes any existing one. `TestPrecompressFile_SkipsSidecarsNotWorthShipping` covers this and was shown red with the removal reverted.
+**Preventative rule:** When code derives an output from an input and has a "skip" branch, the skip branch must also delete a previously derived output. Otherwise "don't write" silently means "keep the old one". Test a derivation across two versions of the input, not only on a fresh tree. See `mem:self_review_checklist` row 77.

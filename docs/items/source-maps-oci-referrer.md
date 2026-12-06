@@ -8,13 +8,22 @@ Regenerate with: make docs   (or: go run ./scripts/gen-docs)
 
 | Field | Value |
 | --- | --- |
-| Status | open |
-| Stage | backlog |
+| Status | shipped |
 | Kind | feature |
 | Tier | polish |
 | Area | Build & Packaging |
 
 ## Summary
 
-Strip source maps from the shipped image and attach them as a digest-keyed OCI referrer artifact, so Sentry release tagging works without shipping maps to production.
+Layered images no longer ship the server's *.map files (unless --sourcemap). They are archived reproducibly to .pokkum/sourcemaps/server-sourcemaps.tar.gz and, on push, attached to the image digest as an OCI 1.1 referrer (artifactType application/vnd.pokkum.sourcemaps.v1.tar+gzip).
+
+## Implementation
+
+- [internal/core/sourcemaps.go](../../internal/core/sourcemaps.go)
+- [internal/adapters/registry/referrer.go](../../internal/adapters/registry/referrer.go)
+
+## Known Limitations
+
+- A registry without the OCI 1.1 Referrers API keeps the local archive only; there is no tag fallback.
+- No Sentry upload of its own: an error tracker or a CI step fetches the referrer by the image digest.
 

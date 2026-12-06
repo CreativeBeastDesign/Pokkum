@@ -756,11 +756,16 @@ items:
 
   - id: source-maps-oci-referrer
     title: "Source maps as an OCI referrer"
-    stage: backlog
-    status: open
+    status: shipped
     kind: feature
     tier: polish
-    summary: "Strip source maps from the shipped image and attach them as a digest-keyed OCI referrer artifact, so Sentry release tagging works without shipping maps to production."
+    summary: "Layered images no longer ship the server's *.map files (unless --sourcemap). They are archived reproducibly to .pokkum/sourcemaps/server-sourcemaps.tar.gz and, on push, attached to the image digest as an OCI 1.1 referrer (artifactType application/vnd.pokkum.sourcemaps.v1.tar+gzip)."
+    impl:
+      - internal/core/sourcemaps.go
+      - internal/adapters/registry/referrer.go
+    limitations:
+      - "A registry without the OCI 1.1 Referrers API keeps the local archive only; there is no tag fallback."
+      - "No Sentry upload of its own: an error tracker or a CI step fetches the referrer by the image digest."
 
   - id: cache-control-contract
     title: "Cache-Control contract, tested for every strategy"
@@ -1021,3 +1026,119 @@ items:
       a hand-written manifest survives a deploy untouched; what Pokkum cannot do is generate that
       sidecar, since only the OTel one is injectable.
     related: ["extra-project-paths", "custom-base-lock-slot", "base-image-signature-verification", "chainguard-static-preset", "agent-guide-command"]
+
+  - id: lean-nossl-base
+    title: "Lean distroless/base-nossl base for default Bun builds"
+    status: shipped
+    kind: feature
+    tier: polish
+    summary: "When `base` is unset, a default Bun build whose dependency trees need only glibc gets distroless/base-nossl-debian12 — about 9 MB smaller and without OpenSSL, the source of the default base's only HIGH CVE."
+    problem: |
+      Bun links only against glibc, yet every image carried cc-debian12's libstdc++, libgcc and
+      libssl3. The base must be chosen before the build (the CVE gate, VEX labels and cache key
+      bind to it), so the choice is predicted from `node_modules`, then re-verified against the
+      built trees and the Bun binary; a need outside glibc fails the build and names it.
+    flags: ["--base", "base"]
+    impl:
+      - internal/core/leanbase.go
+      - internal/adapters/nativeinspect/sharedlibs.go
+    limitations:
+      - "Libraries loaded with dlopen at runtime (Bun FFI) are invisible to the check; such projects should set `base: distroless`."
+      - "Applies only to the pinned default Bun version without `--bun-binary` or a stub launcher, and never to offline/hermetic builds; anything else keeps cc-debian12."
+      - "A production dependency with a prebuilt for another OS on the build host (sharp on a Mac) keeps cc-debian12, because the Linux counterpart's needs cannot be checked from that host — even when that counterpart would have been fine."
+
+  - id: dependency-layer-epoch
+    title: "Dependency layers no longer change with every commit"
+    status: shipped
+    kind: hardening
+    tier: polish
+    summary: "node_modules, vendor and native layers take their tar timestamp from the dependency tree instead of SOURCE_DATE_EPOCH, so an app-only commit re-pushes and re-pulls only the app layers."
+    impl:
+      - internal/adapters/packager/depepoch.go
+    limitations:
+      - "The timestamp hashes paths and sizes only, so an edit that changes no size anywhere in the tree keeps the old time (the layer bytes still change)."
+
+  - id: cached-layer-compression
+    title: "Smaller cached layers, and a layer cache keyed on encoder settings"
+    status: shipped
+    kind: hardening
+    tier: polish
+    summary: "The Bun, pokkum-init and pokkum-static layers are compressed at gzip BestCompression (Bun 1.4.4: 44.2 → 38.4 MB per platform), and the layer cache key now includes the encoder version and levels. PID-1 binaries are built with nethttpomithttp2; static builds no longer write .zst sidecars."
+    impl:
+      - internal/adapters/packager/effort.go
+      - internal/adapters/layercacheutils/layercacheutils.go
+    limitations:
+      - "First build after upgrading recompresses the Bun layer once (about 3.5 s per platform); later builds hit the cache."
+
+  - id: node-modules-unreachable-prune
+    title: "node_modules JavaScript nothing can load is left out"
+    status: shipped
+    kind: feature
+    tier: polish
+    summary: "For packages with an exports map, .js/.cjs/.mjs/.ts files that no entry point, static or deep import, app-output import or file-name mention reaches are left out of /app/node_modules (date-fns' CDN bundles: -5.5 MB in the benchmark app). --no-prune-unreachable keeps them."
+    impl:
+      - internal/adapters/pruneutils/unreachable.go
+      - internal/adapters/packager/packager.go
+    limitations:
+      - "Packages without an exports map, or with a computed require()/import(), are left whole."
+      - "A file loaded only through a name built at runtime from fragments (no literal file name anywhere) would be missed; the computed-require rule catches the common forms. --no-prune-unreachable is the escape hatch."
+
+  - id: layer-volatility-order
+    title: "Layered images order layers by volatility"
+    status: shipped
+    kind: hardening
+    tier: polish
+    summary: "Bun, pokkum-init, then the dependency trees (vendor, node_modules, native), then the app's server, client and prerendered output, so an app-only deploy leaves the shared prefix intact."
+    impl:
+      - internal/adapters/packager/packager.go
+
+  - id: precompress-min-saving
+    title: "Precompressed sidecars only when they save enough; .zst opt-in"
+    status: shipped
+    kind: hardening
+    tier: polish
+    summary: ".gz/.br sidecars are written only when they save at least 1 KB and 10%; a sidecar from an earlier, compressible version of a file is removed. .zst sidecars for --strategy=static return with --precompress-zstd."
+    impl:
+      - internal/adapters/precompressutils/precompressutils.go
+
+  - id: chainguard-base-library-check
+    title: "--base chainguard is checked against its own library set"
+    status: shipped
+    kind: hardening
+    tier: polish
+    summary: "Builds on cgr.dev/chainguard/glibc-dynamic verify after Prepare that nothing shipped needs a library the image lacks (it has glibc, libgcc_s and libstdc++, but no libssl or libgomp), and fail with the opt-out instead of producing an image that cannot start."
+    impl:
+      - internal/core/leanbase.go
+    related: ["lean-nossl-base"]
+
+  - id: action-cli-archive-cache
+    title: "GitHub Action caches the verified CLI archive"
+    status: shipped
+    kind: infra
+    tier: polish
+    summary: "The action resolves the CLI version to a concrete tag and caches the release archive per version, OS and architecture; install.sh re-verifies a cached archive against a freshly downloaded checksums.txt and replaces it on mismatch."
+    impl:
+      - action.yml
+      - install.sh
+
+  - id: base-image-blob-cache
+    title: "Verified on-disk cache of base-image blobs"
+    status: shipped
+    kind: feature
+    tier: polish
+    summary: "Base-image manifests, configs and layers are cached by sha256 under the Pokkum cache dir, shared across projects, verified on write and on every read. A warm build on an unchanged pokkum.lock makes no base-image registry requests (was 3 manifest + 14 blob GETs). --no-base-cache / POKKUM_NO_BASE_CACHE=1 opt out; POKKUM_BASE_CACHE_MAX_MB caps it (2 GiB, LRU)."
+    impl:
+      - internal/adapters/blobcacheutils/blobcacheutils.go
+      - internal/adapters/baseimage/blobcache.go
+    limitations:
+      - "Base signature verification still fetches the mutable .sig tag every build."
+
+  - id: pid1-request-path
+    title: "Faster readiness and conditional requests in the PID-1 binaries"
+    status: shipped
+    kind: hardening
+    tier: polish
+    summary: "pokkum-init probes the app's readiness endpoint every 150 ms until the first success (then each second) over one reused connection. pokkum-static answers a matching If-None-Match from a startup file index and its ETag cache without opening the file (about 30 µs to under 1 µs per 304)."
+    impl:
+      - supervisor/cmd/pokkum-init/probe.go
+      - supervisor/cmd/pokkum-static/server.go
