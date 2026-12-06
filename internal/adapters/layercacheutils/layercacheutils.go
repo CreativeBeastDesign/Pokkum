@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime/debug"
+	"sync"
 
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/types"
@@ -51,8 +53,21 @@ func ResolveCacheDir() string {
 // merely passing a fixed modTime through from the caller — makes that
 // invariant impossible to violate by accident from this function's own
 // signature, for any future caller.
+//
+// The fifth input, EncoderFormat, is the part of "what determines the bytes"
+// that lives in this binary rather than in the arguments: the compression
+// level and the compressor library's version. Without it (until 2026-12-05) a
+// level change or a klauspost/compress upgrade kept serving the old encoder's
+// bytes from a warm cache while a cold machine produced new ones — the image
+// digest then depended on what happened to be in ~/.cache.
 func ComputeKey(targetPath string, contentSHA256 string, platform ports.Platform, compression ports.CompressionAlgorithm) string {
+	return computeKey(EncoderFormat(), targetPath, contentSHA256, platform, compression)
+}
+
+func computeKey(encoderFormat, targetPath string, contentSHA256 string, platform ports.Platform, compression ports.CompressionAlgorithm) string {
 	h := sha256.New()
+	h.Write([]byte(encoderFormat))
+	h.Write([]byte("\x00"))
 	h.Write([]byte(targetPath))
 	h.Write([]byte("\x00"))
 	h.Write([]byte(contentSHA256))
@@ -414,4 +429,38 @@ func writeSidecar(cacheDir string, key string, meta layerMeta) error {
 		return err
 	}
 	return os.Rename(tmpName, sidecarPath(cacheDir, key))
+}
+
+// LayerFormatRevision names how Pokkum writes a cached immutable layer: tar
+// header shape, timestamps and compression level. Bump it whenever any of that
+// changes, so entries written the old way stop matching. Revision 2
+// (2026-12-05) raised the cached layers from BestSpeed to best compression.
+const LayerFormatRevision = 2
+
+var (
+	encoderFormatOnce sync.Once
+	encoderFormat     string
+)
+
+// EncoderFormat returns the cache-key component describing this binary's layer
+// encoder: LayerFormatRevision plus the klauspost/compress module version
+// compiled in. A binary with no module build info (unusual; `go build` always
+// records it) reports "unknown", which still keys consistently within itself.
+func EncoderFormat() string {
+	encoderFormatOnce.Do(func() {
+		version := "unknown"
+		if bi, ok := debug.ReadBuildInfo(); ok {
+			for _, dep := range bi.Deps {
+				if dep.Path == "github.com/klauspost/compress" {
+					version = dep.Version
+					if dep.Replace != nil {
+						version = dep.Replace.Path + "@" + dep.Replace.Version
+					}
+					break
+				}
+			}
+		}
+		encoderFormat = fmt.Sprintf("layer-format/%d klauspost-compress/%s", LayerFormatRevision, version)
+	})
+	return encoderFormat
 }

@@ -42,6 +42,15 @@
 // Resolver; callers that build continuously should create a fresh Resolver per
 // process or accept the memory, since a base image's manifest is small.
 //
+// Across processes, every manifest, config and layer Resolve hands out is
+// backed by the shared, digest-verified on-disk blob store in blobcacheutils
+// (see blobcache.go). A digest-pinned reference — pokkum.lock's PinnedRef —
+// whose manifest is already stored is resolved with no registry request at
+// all; a tag always costs one manifest GET, because only the registry can say
+// what a tag points at now. Image bytes are identical with and without the
+// store. POKKUM_NO_BASE_CACHE=1 (--no-base-cache) or WithBlobCacheDir("")
+// turns it off.
+//
 // Caveat: a cached entry's underlying go-containerregistry objects (the
 // v1.ImageIndex or v1.Image the top-level pull produced) remain bound to the
 // context.Context that was live when they were first fetched, because that
@@ -123,6 +132,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 
+	"github.com/CreativeBeastDesign/pokkum/internal/adapters/blobcacheutils"
 	"github.com/CreativeBeastDesign/pokkum/internal/adapters/keymaterialutils"
 	"github.com/CreativeBeastDesign/pokkum/internal/adapters/lockfileutils"
 	"github.com/CreativeBeastDesign/pokkum/internal/adapters/registryutils"
@@ -172,6 +182,14 @@ type Resolver struct {
 	// the pull memo above already stopped the *manifest* being re-fetched but
 	// not the session being rebuilt around it.
 	sessions registryutils.SessionCache
+
+	// blobDir overrides the shared on-disk blob cache directory (tests).
+	// blobDirSet distinguishes "not configured" (use the env/default) from
+	// an explicit "" (disabled). See blobStore.
+	blobDir    string
+	blobDirSet bool
+	blobMu     sync.Mutex
+	blobStores map[string]*blobcacheutils.Store
 }
 
 // sessionKey identifies one distinct remote option set for session
@@ -283,6 +301,16 @@ func WithKeylessVerifier(verifier ports.KeylessVerifier) Option {
 		if verifier != nil {
 			r.keyless = verifier
 		}
+	}
+}
+
+// WithBlobCacheDir points the Resolver's on-disk base-image blob cache at dir
+// instead of the shared default (blobcacheutils.DefaultDir). An empty dir
+// disables the cache for this Resolver. POKKUM_NO_BASE_CACHE still wins.
+func WithBlobCacheDir(dir string) Option {
+	return func(r *Resolver) {
+		r.blobDir = dir
+		r.blobDirSet = true
 	}
 }
 
@@ -597,6 +625,10 @@ func (r *Resolver) Resolve(ctx context.Context, req ports.BaseImageRequest) (*po
 				entry.LastScannedAt = existing.LastScannedAt
 				entry.VulnerabilitiesCount = existing.VulnerabilitiesCount
 				entry.MaxSeverity = existing.MaxSeverity
+				// The fixable/unfixed split and the scan-reuse key belong
+				// to the same digest; dropping them made the next build
+				// gate strictly and rescan for no reason.
+				entry.Scan = existing.Scan
 			}
 		}
 		lockfileutils.SetLockedBase(lf, lockKey, entry)
@@ -756,7 +788,15 @@ func lookupLockedBase(lf *ports.PokkumLockfile, preset ports.BaseImagePreset, lo
 	// file anyone can hand-edit, so a slot can still end up paired with an
 	// entry describing a different image. entry.Ref is the entry's own
 	// authoritative statement of what it is, and it has to agree.
-	if ok && preset == core.BaseImageCustom && !sameLockedRef(entry.Ref, ref) {
+	//
+	// For EVERY preset, not only custom. Until 2026-12-05 this guard was
+	// custom-only on the reasoning that a fixed preset's slot can only ever
+	// hold that preset's image. It could not: --strategy=static shared the
+	// "chainguard" slot with --hardened, `pokkum base update` re-pinned it to
+	// glibc-dynamic, and the next static build trusted that entry and shipped
+	// glibc. A fixed preset whose entry names another image is a miss, and the
+	// resolve re-pins the slot to the image actually asked for.
+	if ok && !sameLockedRef(entry.Ref, ref) {
 		return ports.BaseLockEntry{}, false, false
 	}
 	return entry, ok, fromLegacy
@@ -775,11 +815,37 @@ func (r *Resolver) pull(ctx context.Context, parsedRef name.Reference, rawRef st
 	}
 	r.mu.Unlock()
 
-	r.logger().Debug("pulling base image manifest", "ref", rawRef, "insecure", insecure)
 	sess, err := r.remoteSession(insecure, registryConfigPath)
 	if err != nil {
 		return nil, err
 	}
+
+	// A digest-pinned reference (pokkum.lock's PinnedRef, or a user-written
+	// "@sha256:") whose manifest is already in the verified on-disk blob
+	// cache needs no network round-trip at all: the digest is the content
+	// address, and the store re-hashes the bytes before returning them. A tag
+	// is never looked up here — only the registry can say what a tag means
+	// now — and neither is anything when the cache is off.
+	store := r.blobStore()
+	var src *blobSource
+	if store != nil {
+		src = &blobSource{ctx: ctx, sess: sess, repo: parsedRef.Context(), store: store, log: r.logger().Debug}
+		if d, pinned := parsedRef.(name.Digest); pinned {
+			if h, herr := v1.NewHash(d.DigestStr()); herr == nil {
+				if raw, ok, _ := store.ReadAll(h, maxManifestBytes); ok {
+					if pulled, cerr := src.newCachedManifest(h, raw, manifestMediaType(raw, ""), nil); cerr == nil {
+						r.logger().Debug("base image manifest served from local blob cache", "ref", rawRef, "digest", h.String())
+						r.mu.Lock()
+						r.pulls[key] = pullEntry{pull: pulled}
+						r.mu.Unlock()
+						return pulled, nil
+					}
+				}
+			}
+		}
+	}
+
+	r.logger().Debug("pulling base image manifest", "ref", rawRef, "insecure", insecure)
 	// A real manifest GET every time this is reached: the session shares only
 	// the resolved authenticator and http.Client, never manifest bytes. The
 	// memo that avoids a second network round trip is r.pulls above, and it is
@@ -790,7 +856,20 @@ func (r *Resolver) pull(ctx context.Context, parsedRef name.Reference, rawRef st
 		pulled *pulledManifest
 		rerr   error
 	)
+	if err == nil && src != nil {
+		if _, ok := cacheableManifest(desc.MediaType); ok {
+			if perr := store.PutBytes(desc.Digest, desc.Manifest); perr != nil {
+				r.logger().Debug("could not cache base image manifest", "ref", rawRef, "err", perr)
+			}
+			if cp, cerr := src.newCachedManifest(desc.Digest, desc.Manifest, desc.MediaType, nil); cerr == nil {
+				pulled = cp
+			} else {
+				r.logger().Debug("base image manifest not servable from blob cache; using the registry object", "ref", rawRef, "err", cerr)
+			}
+		}
+	}
 	switch {
+	case pulled != nil:
 	case err != nil:
 		rerr = classifyPullErr(rawRef, err)
 	case desc.MediaType.IsIndex():
@@ -814,6 +893,40 @@ func (r *Resolver) pull(ctx context.Context, parsedRef name.Reference, rawRef st
 	r.mu.Unlock()
 
 	return pulled, rerr
+}
+
+// blobStore returns the on-disk base-image blob store, or nil when the cache
+// is disabled (POKKUM_NO_BASE_CACHE, WithBlobCacheDir("")) or its directory
+// cannot be created — a cache that cannot open degrades to the registry, it
+// never fails the build. The environment is read per call so that a
+// --no-base-cache flag applied after the Resolver was constructed still
+// takes effect.
+func (r *Resolver) blobStore() *blobcacheutils.Store {
+	if r == nil || blobcacheutils.Disabled() {
+		return nil
+	}
+	dir := blobcacheutils.DefaultDir()
+	if r.blobDirSet {
+		dir = r.blobDir
+	}
+	if dir == "" {
+		return nil
+	}
+	r.blobMu.Lock()
+	defer r.blobMu.Unlock()
+	if s, ok := r.blobStores[dir]; ok {
+		return s
+	}
+	s, err := blobcacheutils.Open(dir, blobcacheutils.DefaultMaxBytesFromEnv())
+	if err != nil {
+		r.logger().Warn("base image blob cache unavailable; fetching from the registry", "dir", dir, "err", err)
+		s = nil
+	}
+	if r.blobStores == nil {
+		r.blobStores = make(map[string]*blobcacheutils.Store)
+	}
+	r.blobStores[dir] = s
+	return s
 }
 
 // imageForPlatform selects the child image for platform p out of pull, using
@@ -896,9 +1009,9 @@ func platformMatches(cp *v1.Platform, want ports.Platform) bool {
 // require pulling and inspecting layers.
 func staticBaseReason(ref string) (string, bool) {
 	const (
-		staticReason           = "distroless/static ships no dynamic loader or libc; Bun binaries are dynamically linked against libc.so.6, libstdc++.so.6, libgcc_s.so.1 and libm.so.6 and cannot execute without them — use the distroless/cc-debian12 default or the chainguard glibc-dynamic base instead"
-		chainguardStaticReason = "chainguard/static ships no dynamic loader or libc; Bun binaries are dynamically linked against libc.so.6, libstdc++.so.6, libgcc_s.so.1 and libm.so.6 and cannot execute without them — use the distroless/cc-debian12 default or the chainguard glibc-dynamic base instead"
-		scratchReason          = "scratch is an empty filesystem with no dynamic loader or libc; Bun binaries are dynamically linked against libc.so.6, libstdc++.so.6, libgcc_s.so.1 and libm.so.6 and cannot execute in it — use the distroless/cc-debian12 default or the chainguard glibc-dynamic base instead"
+		staticReason           = "distroless/static ships no dynamic loader or libc; Bun binaries are dynamically linked against glibc (libc.so.6, libm.so.6 and the dynamic loader) and cannot execute without them — use the default (distroless/cc-debian12, or distroless/base-nossl-debian12 when nothing needs more than glibc) or the chainguard glibc-dynamic base instead"
+		chainguardStaticReason = "chainguard/static ships no dynamic loader or libc; Bun binaries are dynamically linked against glibc (libc.so.6, libm.so.6 and the dynamic loader) and cannot execute without them — use the default (distroless/cc-debian12, or distroless/base-nossl-debian12 when nothing needs more than glibc) or the chainguard glibc-dynamic base instead"
+		scratchReason          = "scratch is an empty filesystem with no dynamic loader or libc; Bun binaries are dynamically linked against glibc (libc.so.6, libm.so.6 and the dynamic loader) and cannot execute in it — use the default (distroless/cc-debian12, or distroless/base-nossl-debian12 when nothing needs more than glibc) or the chainguard glibc-dynamic base instead"
 	)
 
 	lower := strings.ToLower(strings.TrimSpace(ref))

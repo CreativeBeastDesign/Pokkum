@@ -177,7 +177,7 @@ func buildAppLayer(ctx context.Context, req ports.PackageRequest, modTime time.T
 		size: info.Size(),
 		open: fileOpener(req.App.Path),
 	}
-	return buildLayer(ctx, req.Platform, file, modTime, req.Compression)
+	return buildLayer(ctx, req.Platform, file, modTime, req.Compression, effortPerBuild)
 }
 
 // buildSupervisorLayer produces the deterministic layer Pokkum adds for
@@ -194,7 +194,7 @@ func buildSupervisorLayer(ctx context.Context, req ports.PackageRequest, modTime
 
 	cacheDir := layercacheutils.ResolveCacheDir()
 	contentHash := layercacheutils.ComputeBytesSHA256(req.Supervisor)
-	cacheKey := layercacheutils.ComputeKey(ports.SupervisorPath, contentHash, req.Platform, req.Compression)
+	cacheKey := effortCached.cacheKey(ports.SupervisorPath, contentHash, req.Platform, req.Compression)
 
 	if cached, ok := layercacheutils.Get(cacheDir, cacheKey, req.Compression); ok {
 		return cached, nil
@@ -205,7 +205,7 @@ func buildSupervisorLayer(ctx context.Context, req ports.PackageRequest, modTime
 		size: int64(len(req.Supervisor)),
 		open: bytesOpener(req.Supervisor),
 	}
-	layer, err := buildLayer(ctx, req.Platform, file, modTime, req.Compression)
+	layer, err := buildLayer(ctx, req.Platform, file, modTime, req.Compression, effortCached)
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +224,7 @@ func buildStaticServerLayer(ctx context.Context, req ports.PackageRequest, modTi
 
 	cacheDir := layercacheutils.ResolveCacheDir()
 	contentHash := layercacheutils.ComputeBytesSHA256(req.StaticServer)
-	cacheKey := layercacheutils.ComputeKey(ports.StaticServerPath, contentHash, req.Platform, req.Compression)
+	cacheKey := effortCached.cacheKey(ports.StaticServerPath, contentHash, req.Platform, req.Compression)
 
 	if cached, ok := layercacheutils.Get(cacheDir, cacheKey, req.Compression); ok {
 		return cached, nil
@@ -235,7 +235,7 @@ func buildStaticServerLayer(ctx context.Context, req ports.PackageRequest, modTi
 		size: int64(len(req.StaticServer)),
 		open: bytesOpener(req.StaticServer),
 	}
-	layer, err := buildLayer(ctx, req.Platform, file, modTime, req.Compression)
+	layer, err := buildLayer(ctx, req.Platform, file, modTime, req.Compression, effortCached)
 	if err != nil {
 		return nil, err
 	}
@@ -341,7 +341,7 @@ func (l *singlePassLayer) Uncompressed() (io.ReadCloser, error) {
 // It also returns the attestation records writeTar produced for the entries
 // that asked for one (see tarEntry.recordKey); callers that set no recordKey
 // get nil back and pay nothing for it.
-func buildSinglePassLayer(ctx context.Context, platform ports.Platform, entries []tarEntry, modTime time.Time, compression ports.CompressionAlgorithm) (v1.Layer, []attestutils.Record, error) {
+func buildSinglePassLayer(ctx context.Context, platform ports.Platform, entries []tarEntry, modTime time.Time, compression ports.CompressionAlgorithm, effort compressionEffort) (v1.Layer, []attestutils.Record, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, fmt.Errorf("packager: build %s: %w", platform, err)
 	}
@@ -377,7 +377,7 @@ func buildSinglePassLayer(ctx context.Context, platform ports.Platform, entries 
 		// what a reproducible layer needs). The compression level is untouched,
 		// and the output bytes are identical; the zstd golden and determinism
 		// tests are what hold that claim.
-		zw, err := zstd.NewWriter(compressedWriter, zstd.WithEncoderConcurrency(1))
+		zw, err := zstd.NewWriter(compressedWriter, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(effort.zstdLevel()))
 		if err != nil {
 			_ = tmpFile.Close()
 			_ = os.Remove(tmpPath)
@@ -385,7 +385,7 @@ func buildSinglePassLayer(ctx context.Context, platform ports.Platform, entries 
 		}
 		compressor = zw
 	} else {
-		gw, err := gzip.NewWriterLevel(compressedWriter, gzip.BestSpeed)
+		gw, err := gzip.NewWriterLevel(compressedWriter, effort.gzipLevel())
 		if err != nil {
 			_ = tmpFile.Close()
 			_ = os.Remove(tmpPath)
@@ -486,6 +486,10 @@ type buildState struct {
 	// strippedDirs memoises striputils.StripDirectory per host directory; see
 	// stripTreeOnce in packager.go.
 	strippedDirs sync.Map // string -> *stripMemo
+
+	// unreachable memoises pruneutils.UnreachableModuleFiles per
+	// node_modules dir and seed dirs; see unreachableOnce in packager.go.
+	unreachable sync.Map // string -> *unreachableMemo
 }
 
 func (t *buildState) add(path string) {
@@ -555,7 +559,7 @@ func buildStateFrom(ctx context.Context) (*buildState, bool) {
 
 // buildLayer wraps a single file (plus its parent directory entries) into one
 // deterministic OCI layer in a single pass.
-func buildLayer(ctx context.Context, platform ports.Platform, file layerFile, modTime time.Time, compression ports.CompressionAlgorithm) (v1.Layer, error) {
+func buildLayer(ctx context.Context, platform ports.Platform, file layerFile, modTime time.Time, compression ports.CompressionAlgorithm, effort compressionEffort) (v1.Layer, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("packager: build %s: %w", platform, err)
 	}
@@ -565,7 +569,7 @@ func buildLayer(ctx context.Context, platform ports.Platform, file layerFile, mo
 		return nil, fmt.Errorf("packager: build %s: %w: %w", platform, err, core.ErrPackageFailed)
 	}
 
-	layer, _, err := buildSinglePassLayer(ctx, platform, entries, modTime, compression)
+	layer, _, err := buildSinglePassLayer(ctx, platform, entries, modTime, compression, effort)
 	return layer, err
 }
 
@@ -801,7 +805,7 @@ func BuildCustomFileLayer(ctx context.Context, platform ports.Platform, targetPa
 	}
 	var cacheKey string
 	if hashErr == nil {
-		cacheKey = layercacheutils.ComputeKey(targetPath, contentHash, platform, compression)
+		cacheKey = effortCached.cacheKey(targetPath, contentHash, platform, compression)
 		if cached, ok := layercacheutils.Get(cacheDir, cacheKey, compression); ok {
 			return cached, nil
 		}
@@ -812,7 +816,7 @@ func BuildCustomFileLayer(ctx context.Context, platform ports.Platform, targetPa
 		size: info.Size(),
 		open: fileOpener(sourcePath),
 	}
-	layer, err := buildLayer(ctx, platform, file, modTime, compression)
+	layer, err := buildLayer(ctx, platform, file, modTime, compression, effortCached)
 	if err != nil {
 		return nil, err
 	}
@@ -943,7 +947,7 @@ func treeLayerMemoKey(hostDir, targetPrefix string, modTime time.Time, compressi
 	b.WriteByte(0)
 	b.WriteString(string(compression.Normalize()))
 	b.WriteByte(0)
-	fmt.Fprintf(&b, "%t/%t/%t", wantRecords, pruneOpts.NoPrune, pruneOpts.KeepSourcemap)
+	fmt.Fprintf(&b, "%t/%t/%t/%t", wantRecords, pruneOpts.NoPrune, pruneOpts.KeepSourcemap, pruneOpts.StripSourcemaps)
 	b.WriteByte(0)
 	for _, k := range pruneOpts.KeepPatterns {
 		b.WriteString(k)
@@ -954,6 +958,15 @@ func treeLayerMemoKey(hostDir, targetPrefix string, modTime time.Time, compressi
 		b.WriteString(e)
 		b.WriteByte(1)
 	}
+	b.WriteByte(0)
+	// Hashed rather than inlined: a node_modules exclusion list runs to
+	// hundreds of paths.
+	ex := sha256.New()
+	for _, f := range pruneOpts.ExcludeFiles {
+		ex.Write([]byte(f))
+		ex.Write([]byte{1})
+	}
+	fmt.Fprintf(&b, "%x", ex.Sum(nil))
 	return b.String()
 }
 
@@ -1061,7 +1074,7 @@ func buildDirectoryTreeLayerUncached(ctx context.Context, platform ports.Platfor
 		return nil, pruneutils.PruneResult{}, nil, fmt.Errorf("packager: build %s: %w: %w", platform, err, core.ErrPackageFailed)
 	}
 
-	layer, records, err := buildSinglePassLayer(ctx, platform, entries, modTime, compression)
+	layer, records, err := buildSinglePassLayer(ctx, platform, entries, modTime, compression, effortPerBuild)
 	if err != nil {
 		return nil, pruneutils.PruneResult{}, nil, err
 	}

@@ -81,6 +81,12 @@ type SecurityConfig struct {
 	AllowIncompleteScans *bool                `yaml:"allow_incomplete_scans,omitempty" json:"allow_incomplete_scans,omitempty"`
 	AllowSecretPatterns  []string             `yaml:"allow_secret_patterns,omitempty" json:"allow_secret_patterns,omitempty"`
 	VEXExemptions        []VEXExemptionConfig `yaml:"vex_exemptions,omitempty" json:"vex_exemptions,omitempty"`
+
+	// FailOnUnfixed makes fail_on_cve count findings with no available fix
+	// too (default false: only fixable findings fail the gate, like
+	// `trivy --ignore-unfixed`). A pointer so a profile can turn it off
+	// again, like AllowIncompleteScans.
+	FailOnUnfixed *bool `yaml:"fail_on_unfixed,omitempty" json:"fail_on_unfixed,omitempty"`
 }
 
 // VEXExemptionConfig is the .pokkum.yaml shape of a VEXExemption — see that

@@ -20,6 +20,7 @@ type scanFlags struct {
 	offline         bool
 	allowIncomplete bool
 	bunVersion      string
+	failOnUnfixed   bool
 }
 
 func newScanCommand(ctx context.Context, logger *slog.Logger) *cobra.Command {
@@ -37,7 +38,8 @@ and threshold enforcement via --fail-on.`,
 		},
 	}
 
-	cmd.Flags().StringVar(&flags.failOn, "fail-on", "critical", "Minimum vulnerability severity threshold causing scan failure (low, medium, high, critical)")
+	cmd.Flags().StringVar(&flags.failOn, "fail-on", "critical", "Minimum vulnerability severity threshold causing scan failure (low, medium, high, critical). Only findings that have a fix count unless --fail-on-unfixed is set")
+	cmd.Flags().BoolVar(&flags.failOnUnfixed, "fail-on-unfixed", false, "Count vulnerabilities with no available fix toward --fail-on too (default: reported but not counted, like trivy's ignore-unfixed mode). Env: POKKUM_FAIL_ON_UNFIXED=1")
 	cmd.Flags().BoolVar(&flags.toolchain, "toolchain", false, "Restrict scan to embedded runtime & toolchain advisories")
 	cmd.Flags().StringVar(&flags.output, "output", "text", "Output format (text or json)")
 	cmd.Flags().BoolVar(&flags.offline, "offline", false, "Disable remote vulnerability database queries")
@@ -66,6 +68,9 @@ func runScan(ctx context.Context, logger *slog.Logger, flags *scanFlags, args []
 		Offline:         flags.offline,
 		AllowIncomplete: flags.allowIncomplete,
 		BunVersion:      flags.bunVersion,
+		// The standalone scan always scans fresh (there is no reuse here),
+		// and follows the build's fixable-only default.
+		FailOnUnfixed: resolveFailOnUnfixed(flags.failOnUnfixed, nil),
 	}
 
 	res, scanErr := adapter.Scan(ctx, req)
@@ -95,6 +100,18 @@ func runScan(ctx context.Context, logger *slog.Logger, flags *scanFlags, args []
 	fmt.Printf("Target: %s\n", res.Target)
 	fmt.Printf("Status: %t\n", res.Passed)
 	fmt.Printf("Max Severity Found: %s\n", res.MaxSeverityFound)
+	if res.UnfixedCount > 0 {
+		maxFixable := string(res.MaxFixableSeverity)
+		if maxFixable == "" {
+			maxFixable = "none"
+		}
+		counted := "not counted toward --fail-on (pass --fail-on-unfixed to count them)"
+		if req.FailOnUnfixed {
+			counted = "counted toward --fail-on (--fail-on-unfixed)"
+		}
+		fmt.Printf("Max Fixable Severity: %s\n", maxFixable)
+		fmt.Printf("Without an available fix: %d (max %s), %s\n", res.UnfixedCount, res.MaxUnfixedSeverity, counted)
+	}
 	if res.Incomplete {
 		fmt.Println("⚠ SCAN INCOMPLETE: one or more vulnerability database lookups failed — results below do not reflect full coverage.")
 		for _, w := range res.Warnings {

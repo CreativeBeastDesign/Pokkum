@@ -209,6 +209,8 @@ func TestTreeLayerMemoKeyDistinguishesInputs(t *testing.T) {
 		"KeepPatterns set":        treeLayerMemoKey("/tmp/tree", "/app/vendor", memoEpoch, ports.CompressionGzip, pruneutils.PruneOptions{KeepPatterns: []string{"**/*.node"}}, true),
 		"ExcludeDirs set":         treeLayerMemoKey("/tmp/tree", "/app/vendor", memoEpoch, ports.CompressionGzip, pruneutils.PruneOptions{ExcludeDirs: []string{"client"}}, true),
 		"KeepPatterns reordered":  treeLayerMemoKey("/tmp/tree", "/app/vendor", memoEpoch, ports.CompressionGzip, pruneutils.PruneOptions{KeepPatterns: []string{"b", "a"}}, true),
+		"ExcludeFiles set":        treeLayerMemoKey("/tmp/tree", "/app/vendor", memoEpoch, ports.CompressionGzip, pruneutils.PruneOptions{ExcludeFiles: []string{"lib/cdn.min.js"}}, true),
+		"StripSourcemaps set":     treeLayerMemoKey("/tmp/tree", "/app/vendor", memoEpoch, ports.CompressionGzip, pruneutils.PruneOptions{StripSourcemaps: true}, true),
 	}
 	for name, key := range cases {
 		if key == base() {

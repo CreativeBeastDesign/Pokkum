@@ -531,6 +531,50 @@ func checkPokkumIgnore(dir string, fix bool) ports.DoctorCheck {
 	}
 }
 
+// doctorFailOnUnfixed is the build's --fail-on-cve policy for this project
+// (POKKUM_FAIL_ON_UNFIXED, then security.fail_on_unfixed), so doctor reports
+// a base as failing exactly when a build would refuse it. An unreadable
+// config falls back to the default (fixable findings only); doctor's config
+// check reports the config problem itself.
+func doctorFailOnUnfixed(dir string, logger *slog.Logger) bool {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	mgr, err := config.New(dir, logger)
+	if err != nil {
+		return resolveFailOnUnfixed(false, nil)
+	}
+	projCfg, err := mgr.Load(dir)
+	if err != nil {
+		return resolveFailOnUnfixed(false, nil)
+	}
+	return resolveFailOnUnfixed(false, projCfg)
+}
+
+// cachedAuditFails applies the build's gate to a lock entry's recorded audit
+// at CRITICAL, mirroring the pipeline's offline cached-audit gate: the
+// fixable/unfixed split is used only when the scan record describes the same
+// audit as max_severity; otherwise the reading is strict (unfixed counted).
+// It returns the severity that failed and whether only fixable findings were
+// counted.
+func cachedAuditFails(entry ports.BaseLockEntry, failOnUnfixed bool) (failed bool, shown string, err error) {
+	rec := entry.Scan
+	if !failOnUnfixed && rec != nil && strings.EqualFold(string(rec.MaxSeverity), entry.MaxSeverity) {
+		if ports.ThresholdExceeded(rec.MaxFixableSeverity, rec.MaxUnfixedSeverity, ports.SeverityCritical, false) {
+			return true, "fixable " + string(rec.MaxFixableSeverity), nil
+		}
+		return false, "", nil
+	}
+	if entry.MaxSeverity == "" {
+		return false, "", nil
+	}
+	sev, err := ports.ParseSeverity(entry.MaxSeverity)
+	if err != nil {
+		return false, "", err
+	}
+	return sev.Rank() >= ports.SeverityCritical.Rank(), entry.MaxSeverity, nil
+}
+
 func checkBaseImageSecurity(dir string, logger *slog.Logger) ports.DoctorCheck {
 	lockPath := filepath.Join(dir, ports.PokkumLockfileName)
 	lf, err := lockfileutils.LoadLockfile(lockPath)
@@ -550,6 +594,7 @@ func checkBaseImageSecurity(dir string, logger *slog.Logger) ports.DoctorCheck {
 		}
 	}
 
+	failOnUnfixed := doctorFailOnUnfixed(dir, logger)
 	adapter := scanner.NewAdapter(logger)
 	var vulnerableBases []string
 	var incompleteBases []string
@@ -564,32 +609,37 @@ func checkBaseImageSecurity(dir string, logger *slog.Logger) ports.DoctorCheck {
 		}
 
 		res, err := adapter.Scan(context.Background(), ports.ScanRequest{
-			Target:  target,
-			FailOn:  ports.SeverityCritical,
-			Offline: false,
+			Target:        target,
+			FailOn:        ports.SeverityCritical,
+			FailOnUnfixed: failOnUnfixed,
+			Offline:       false,
 		})
 		switch {
 		case errors.Is(err, core.ErrScanIncomplete):
 			if entry.LastScannedAt != "" {
 				if entry.VulnerabilitiesCount > 0 {
-					if sev, err := ports.ParseSeverity(entry.MaxSeverity); err == nil {
-						if sev == ports.SeverityCritical {
-							vulnerableBases = append(vulnerableBases, fmt.Sprintf("%s (%s: %s [cached audit from %s])", name, target, entry.MaxSeverity, entry.LastScannedAt))
-						}
-					} else {
+					failed, shown, err := cachedAuditFails(entry, failOnUnfixed)
+					switch {
+					case err != nil:
 						incompleteBases = append(incompleteBases, fmt.Sprintf("%s (%s: invalid severity %q)", name, target, entry.MaxSeverity))
+					case failed:
+						vulnerableBases = append(vulnerableBases, fmt.Sprintf("%s (%s: %s [cached audit from %s])", name, target, shown, entry.LastScannedAt))
 					}
 				}
 			} else {
 				incompleteBases = append(incompleteBases, fmt.Sprintf("%s (%s)", name, target))
 			}
 		case err != nil || !res.Passed:
-			vulnerableBases = append(vulnerableBases, fmt.Sprintf("%s (%s: %s)", name, target, res.MaxSeverityFound))
+			shown := string(res.MaxSeverityFound)
+			if !failOnUnfixed && res.MaxFixableSeverity != "" {
+				shown = "fixable " + string(res.MaxFixableSeverity)
+			}
+			vulnerableBases = append(vulnerableBases, fmt.Sprintf("%s (%s: %s)", name, target, shown))
 		}
 	}
 
 	if len(vulnerableBases) > 0 {
-		msg := fmt.Sprintf("critical security vulnerabilities detected in locked base image(s): %s", strings.Join(vulnerableBases, ", "))
+		msg := fmt.Sprintf("critical vulnerabilities that would fail a `--fail-on-cve critical` build detected in locked base image(s): %s", strings.Join(vulnerableBases, ", "))
 		if len(incompleteBases) > 0 {
 			msg += fmt.Sprintf("; additionally, could not complete the check for: %s", strings.Join(incompleteBases, ", "))
 		}

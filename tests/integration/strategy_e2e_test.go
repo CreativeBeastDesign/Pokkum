@@ -138,14 +138,15 @@ func TestFixtureDrivenE2E_AllStrategies(t *testing.T) {
 			// now asserts the CORRECT entrypoint: {SupervisorPath, "--",
 			// BunBinaryPath, AppServerIndexPath} (exec "bun /app/server/index.js").
 			wantEntrypoint: []string{ports.SupervisorPath, "--", ports.BunBinaryPath, ports.BunNoInstallFlag, ports.AppServerIndexPath},
-			wantLayerCount: 8, // base + bun + supervisor + server + client + vendor + native + prerendered
+			wantLayerCount: 8, // base + bun + supervisor + vendor + native + server + client + prerendered
+			// Least volatile first (2026-12-06): dependency trees before the app's own output.
 			wantLayers: []wantLayer{
 				{index: 1, member: "usr/local/bin/bun"},
 				{index: 2, member: "pokkum/init"},
-				{index: 3, member: "app/server/index.js"},
-				{index: 4, member: "app/client/app.js"},
-				{index: 5, member: "app/vendor/package.json"},
-				{index: 6, member: "app/native/fixture.node"},
+				{index: 3, member: "app/vendor/package.json"},
+				{index: 4, member: "app/native/fixture.node"},
+				{index: 5, member: "app/server/index.js"},
+				{index: 6, member: "app/client/app.js"},
 				{index: 7, member: "app/prerendered/index.html"},
 			},
 			forbiddenMembers: []string{"pokkum/static"},

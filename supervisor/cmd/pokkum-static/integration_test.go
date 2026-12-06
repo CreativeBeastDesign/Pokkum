@@ -83,13 +83,13 @@ func buildStaticIntegrationFixture(t *testing.T) staticIntegrationFixture {
 
 	// Content must be >=64 bytes with genuine repetition/redundancy —
 	// precompressutils.PrecompressFile skips files under 64 bytes outright
-	// and only keeps a sidecar that achieves real positive savings
-	// (buf.Len() < origSize). Random/incompressible content of this size
+	// and only keeps a sidecar that saves at least 1 KB and 10%
+	// (precompressutils.MinSidecarSavingBytes/Ratio). Random/incompressible content of this size
 	// would silently produce no sidecars and the fixture would be wrong.
-	appJS := bytes.Repeat([]byte("console.log('fixture client bundle');\n"), 20)
-	immutableJS := bytes.Repeat([]byte("export const CHUNK_ID = 'a1b2c3d4'; console.log('pokkum immutable chunk');\n"), 25)
-	favicon := bytes.Repeat([]byte("<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"1\"/></svg>\n"), 20)
-	indexHTML := bytes.Repeat([]byte("<!doctype html><html><body><h1>Pokkum Static Fixture</h1></body></html>\n"), 20)
+	appJS := bytes.Repeat([]byte("console.log('fixture client bundle');\n"), 80)
+	immutableJS := bytes.Repeat([]byte("export const CHUNK_ID = 'a1b2c3d4'; console.log('pokkum immutable chunk');\n"), 80)
+	favicon := bytes.Repeat([]byte("<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"1\"/></svg>\n"), 80)
+	indexHTML := bytes.Repeat([]byte("<!doctype html><html><body><h1>Pokkum Static Fixture</h1></body></html>\n"), 80)
 
 	writeFile := func(p string, content []byte) {
 		t.Helper()

@@ -14,12 +14,17 @@ type BaseImagePreset string
 const (
 	// BaseImageDistroless is the default: gcr.io/distroless/cc-debian12:nonroot.
 	//
-	// The "cc" variant is mandatory, not a preference. A Bun-compiled binary is
-	// dynamically linked against libc.so.6, libstdc++.so.6 and libgcc_s.so.1;
-	// distroless/static and scratch provide none of these and produce a
-	// container that exits immediately with a loader error. Any resolver that
-	// substitutes a static base must fail with core.ErrBaseImageIncompatible
-	// rather than produce an image that cannot start.
+	// A glibc is mandatory: Bun is dynamically linked against libc.so.6 and
+	// the dynamic loader, which distroless/static and scratch do not ship, so
+	// they produce a container that exits immediately with a loader error. Any
+	// resolver that substitutes a static base must fail with
+	// core.ErrBaseImageIncompatible rather than produce an image that cannot
+	// start.
+	//
+	// The "cc" variant on top of glibc (libstdc++, libgcc_s, libssl) is what
+	// native addons need; Bun itself no longer does (measured on 1.4.4 and 1.4.5, all three targets). When
+	// the user has not chosen a base and nothing shipped needs those
+	// libraries, core substitutes BaseImageDistrolessNoSSL.
 	BaseImageDistroless BaseImagePreset = "distroless"
 
 	// BaseImageChainguard selects cgr.dev/chainguard/glibc-dynamic, a hardened,
@@ -43,6 +48,32 @@ const (
 	// would let a plain build and a --runtime=node build in the same project
 	// silently overwrite each other's pinned digest in one lock slot.
 	BaseImageDistrolessNode BaseImagePreset = "distroless-node"
+
+	// BaseImageDistrolessNoSSL selects gcr.io/distroless/base-nossl-debian12:nonroot:
+	// glibc, ca-certificates and tzdata, without libssl/libcrypto, libstdc++,
+	// libgcc_s or libgomp. Bun 1.4.x links only libc, libm, libpthread, libdl
+	// and the dynamic loader (its TLS is BoringSSL, statically linked), so a
+	// project with no native addons needs nothing the cc variant adds.
+	//
+	// It is never chosen blindly. core picks it in place of the implicit
+	// distroless default only when native inspection proves no shipped ELF
+	// needs a library outside glibc (see BuildRequest's lean-base selection),
+	// and the build refuses — rather than producing an image that cannot
+	// start — when the resolved Bun binary itself needs more than this base
+	// provides. Selecting it explicitly gets the same post-build check (core.verifyLeanBase).
+	//
+	// Its own preset, not a Ref override on BaseImageDistroless, because the
+	// preset string is the pokkum.lock key (see BaseImageDistrolessNode).
+	BaseImageDistrolessNoSSL BaseImagePreset = "distroless-nossl"
+
+	// BaseImageChainguardStatic selects cgr.dev/chainguard/static, the libc-free
+	// default for --strategy=static. It used to be the BaseImageChainguard
+	// preset with a Ref override, which shared the "chainguard" pokkum.lock slot
+	// with the glibc-dynamic --hardened base: `pokkum base update` re-pinned that
+	// slot to glibc-dynamic, and the next static build shipped glibc (16.0 MB
+	// instead of 7.5 MB, 7 OS packages instead of 3) while its labels still
+	// said static. Same signer as BaseImageChainguard.
+	BaseImageChainguardStatic BaseImagePreset = "chainguard-static"
 
 	// BaseImageCustom means the user supplied an explicit reference in
 	// BaseImageRequest.Ref. Pokkum performs the same libc compatibility check
@@ -114,7 +145,48 @@ const (
 	// O=sigstore.dev, CN=sigstore-intermediate with a ~10-minute validity
 	// window (a genuine ephemeral Fulcio keyless cert).
 	DistrolessNodeBaseRef = "gcr.io/distroless/nodejs24-debian12:nonroot"
+
+	// DistrolessNoSSLBaseRef is the canonical reference for
+	// BaseImageDistrolessNoSSL. Its Cosign signature was verified live on
+	// 2026-12-05 against the same keyless identity as the other distroless
+	// presets (cosign verify --certificate-identity
+	// keyless@distroless.iam.gserviceaccount.com --certificate-oidc-issuer
+	// https://accounts.google.com).
+	DistrolessNoSSLBaseRef = "gcr.io/distroless/base-nossl-debian12:nonroot"
 )
+
+// NoSSLBaseSharedLibs is the set of shared-object sonames
+// BaseImageDistrolessNoSSL provides: glibc and its dynamic loaders, nothing
+// else. An ELF that needs any soname outside this set cannot run on that base.
+var NoSSLBaseSharedLibs = map[string]bool{
+	"libc.so.6":             true,
+	"libm.so.6":             true,
+	"libpthread.so.0":       true,
+	"libdl.so.2":            true,
+	"librt.so.1":            true,
+	"libresolv.so.2":        true,
+	"libutil.so.1":          true,
+	"ld-linux-x86-64.so.2":  true,
+	"ld-linux-aarch64.so.1": true,
+}
+
+// ChainguardBaseSharedLibs is the set of sonames BaseImageChainguard
+// (cgr.dev/chainguard/glibc-dynamic) provides: glibc with its loaders and NSS
+// modules, plus libgcc_s and libstdc++. Unlike distroless/cc it has no
+// libssl/libcrypto and no libgomp. Listed from the image on 2026-12-06
+// (amd64 and arm64); an ELF needing anything else cannot run on it.
+var ChainguardBaseSharedLibs = func() map[string]bool {
+	m := map[string]bool{
+		"libanl.so.1": true, "libBrokenLocale.so.1": true, "libmvec.so.1": true,
+		"libnsl.so.1": true, "libnss_compat.so.2": true, "libnss_dns.so.2": true,
+		"libnss_files.so.2": true, "libthread_db.so.1": true, "libc_malloc_debug.so.0": true,
+		"libgcc_s.so.1": true, "libstdc++.so.6": true,
+	}
+	for k := range NoSSLBaseSharedLibs {
+		m[k] = true
+	}
+	return m
+}()
 
 // StaticBaseRef is the default base image for --strategy=static builds: a
 // fully static, libc-free image that can run the statically linked pokkum-static
@@ -122,10 +194,11 @@ const (
 // base via --base; see internal/ports/packager.go for the runtime contract the
 // static server satisfies on such a base.
 //
-// Paired with BaseImageChainguard, not BaseImageDistroless. Pokkum keys
+// Paired with its own preset, BaseImageChainguardStatic. Pokkum keys
 // pokkum.lock entries by preset, and each preset must identify exactly one
 // upstream image — the invariant that makes BaseImageDistrolessNode its own
-// preset rather than a Ref override. Pointing this at distroless/static while
+// preset rather than a Ref override. It was a Ref override on
+// BaseImageChainguard until 2026-12-05, which broke exactly that invariant. Pointing this at distroless/static while
 // keeping the distroless preset was tried and immediately collided: a project
 // with an existing "distroless" lock entry for cc-debian12 had its static build
 // resolve straight back to cc-debian12, silently, because the lock key matched.
@@ -197,7 +270,7 @@ const (
 // core normalises it to DefaultBaseImagePreset before validating.
 func (p BaseImagePreset) Valid() bool {
 	switch p {
-	case BaseImageDistroless, BaseImageChainguard, BaseImageDistrolessNode, BaseImageCustom:
+	case BaseImageDistroless, BaseImageChainguard, BaseImageDistrolessNode, BaseImageDistrolessNoSSL, BaseImageChainguardStatic, BaseImageCustom:
 		return true
 	default:
 		return false
@@ -218,6 +291,10 @@ func (p BaseImagePreset) DefaultRef() (string, bool) {
 		return ChainguardBaseRef, true
 	case BaseImageDistrolessNode:
 		return DistrolessNodeBaseRef, true
+	case BaseImageDistrolessNoSSL:
+		return DistrolessNoSSLBaseRef, true
+	case BaseImageChainguardStatic:
+		return StaticBaseRef, true
 	default:
 		return "", false
 	}
@@ -230,7 +307,7 @@ func (p BaseImagePreset) DefaultRef() (string, bool) {
 // behavior for a self-signed base image.
 func (p BaseImagePreset) DefaultVerifyMode() BaseImageVerifyMode {
 	switch p {
-	case BaseImageDistroless, BaseImageChainguard, BaseImageDistrolessNode:
+	case BaseImageDistroless, BaseImageChainguard, BaseImageDistrolessNode, BaseImageDistrolessNoSSL, BaseImageChainguardStatic:
 		return BaseImageVerifyKeyless
 	default:
 		return BaseImageVerifyStaticKey
@@ -263,7 +340,7 @@ func (p BaseImagePreset) DefaultVerifyMode() BaseImageVerifyMode {
 // on whether Pokkum trusts an upstream base image signature.
 func (p BaseImagePreset) DefaultKeylessIdentity() (KeylessIdentity, bool) {
 	switch p {
-	case BaseImageDistroless, BaseImageDistrolessNode:
+	case BaseImageDistroless, BaseImageDistrolessNode, BaseImageDistrolessNoSSL:
 		// One identity for both distroless presets, deliberately: the
 		// distroless project signs every image it publishes with the same
 		// keyless identity. Confirmed empirically for nodejs24-debian12 on
@@ -273,7 +350,7 @@ func (p BaseImagePreset) DefaultKeylessIdentity() (KeylessIdentity, bool) {
 			Issuer: DistrolessKeylessIssuer,
 			SAN:    DistrolessKeylessSAN,
 		}, true
-	case BaseImageChainguard:
+	case BaseImageChainguard, BaseImageChainguardStatic:
 		return KeylessIdentity{
 			Issuer: ChainguardKeylessIssuer,
 			SAN:    ChainguardKeylessSAN,
@@ -389,6 +466,13 @@ type BaseLockEntry struct {
 	LastScannedAt        string `json:"last_scanned_at,omitempty"`
 	VulnerabilitiesCount int    `json:"vulnerabilities_count,omitempty"`
 	MaxSeverity          string `json:"max_severity,omitempty"`
+
+	// Scan is the fixable/unfixed split and scan-reuse key of the last
+	// recorded scan, written by a ports.ScanRecordStore (keyed by Digest,
+	// so it is a property of the image content, not of the slot). Absent in
+	// a lock written before it existed — see ScanRecord for why that absence
+	// is read conservatively.
+	Scan *ScanRecord `json:"scan,omitempty"`
 }
 
 // PokkumLockfile represents the structure of pokkum.lock files.

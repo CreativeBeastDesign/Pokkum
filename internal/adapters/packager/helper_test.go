@@ -35,6 +35,16 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv("DOCKER_CONFIG", dir); err != nil {
 		panic(err)
 	}
+	// The cached immutable-binary layers (supervisor, static server, Bun) go
+	// through layercacheutils.ResolveCacheDir. Left at the developer's real
+	// cache, a golden test is answered by whatever bytes an earlier build
+	// stored there, so a change to how those layers are written cannot move a
+	// golden digest (2026-12-05: reverting the compression level left
+	// TestGoldenImageDigests unchanged). Tests that need a fresh cache per
+	// case still set their own.
+	if err := os.Setenv("POKKUM_CACHE_DIR", dir); err != nil {
+		panic(err)
+	}
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)

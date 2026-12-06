@@ -166,10 +166,15 @@ const (
 	SBOMAttachAuto        = ports.SBOMAttachAuto
 	DefaultSBOMAttachMode = ports.DefaultSBOMAttachMode
 
-	BaseImageDistroless    = ports.BaseImageDistroless
-	BaseImageChainguard    = ports.BaseImageChainguard
-	BaseImageCustom        = ports.BaseImageCustom
-	DefaultBaseImagePreset = ports.DefaultBaseImagePreset
+	BaseImageDistroless = ports.BaseImageDistroless
+	BaseImageChainguard = ports.BaseImageChainguard
+	BaseImageCustom     = ports.BaseImageCustom
+	// BaseImageDistrolessNoSSL is the lean glibc-only base core substitutes
+	// for the implicit distroless default when nothing shipped needs more.
+	BaseImageDistrolessNoSSL = ports.BaseImageDistrolessNoSSL
+	// BaseImageChainguardStatic is the libc-free default for --strategy=static.
+	BaseImageChainguardStatic = ports.BaseImageChainguardStatic
+	DefaultBaseImagePreset    = ports.DefaultBaseImagePreset
 	// StaticBaseRef is the default base image for --strategy=static builds: a
 	// fully static, libc-free image that runs the statically linked pokkum-static
 	// server. It is used only when a static build does not pin an explicit base.
@@ -448,7 +453,7 @@ func ParseBaseImagePreset(s string) (BaseImagePreset, error) {
 // baseImagePresetNames lists the recognized preset names for error messages,
 // kept as a single source so ParseBaseImageSpec's error text and
 // BaseImagePreset.Valid's switch cannot silently drift apart.
-var baseImagePresetNames = []BaseImagePreset{BaseImageDistroless, BaseImageChainguard, BaseImageDistrolessNode, BaseImageCustom}
+var baseImagePresetNames = []BaseImagePreset{BaseImageDistroless, BaseImageDistrolessNoSSL, BaseImageChainguard, BaseImageChainguardStatic, BaseImageDistrolessNode, BaseImageCustom}
 
 // looksLikeImageReference reports whether s carries punctuation that only a
 // genuine OCI image reference needs to identify a registry host, a
@@ -658,6 +663,18 @@ type BaseImageOptions struct {
 	// KeylessIssuer is the expected OIDC issuer for keyless verification. Empty means use the preset default.
 	KeylessIssuer string
 
+	// PresetDefaulted is set by Normalize when neither a preset nor a ref was
+	// given and the build fell back to DefaultBaseImagePreset. Only then may
+	// core swap in the leaner BaseImageDistrolessNoSSL (see selectLeanBase):
+	// an explicit `--base distroless` / `base: distroless` keeps cc-debian12,
+	// which is the documented way to opt out. Not a user-facing option.
+	PresetDefaulted bool `json:"-"`
+
+	// LeanSelected records that selectLeanBase replaced the default with
+	// BaseImageDistrolessNoSSL, so the post-Prepare check knows to verify that
+	// what actually ships needs nothing beyond glibc.
+	LeanSelected bool `json:"-"`
+
 	// TrustedRootJSON is the raw Sigstore trusted-root JSON overriding the embedded default. Empty means use the embedded default.
 	// The CLI reads any --sigstore-trusted-root file into these bytes, so every Sigstore trust-root consumer takes the same shape.
 	TrustedRootJSON []byte
@@ -747,8 +764,17 @@ type CompileOptions struct {
 	// KeepVendor specifies custom glob patterns to preserve during vendor pruning.
 	KeepVendor []string
 
-	// NoPrecompress disables build-time static asset pre-compression (.gz, .br, .zst).
+	// NoPrecompress disables build-time static asset pre-compression (.gz, .br).
 	NoPrecompress bool
+
+	// PrecompressZstd also writes .zst copies of static assets for the static
+	// strategy. Off by default: pokkum-static prefers br, then gzip, so a .zst
+	// copy is served only to a client that refuses both.
+	PrecompressZstd bool
+
+	// NoPruneUnreachable keeps node_modules files that nothing can load
+	// (pruneutils.UnreachableModuleFiles); NoPrune implies it.
+	NoPruneUnreachable bool
 
 	// NoStrip disables stripping unneeded debug symbols from native .node ELF addons.
 	NoStrip bool
@@ -941,6 +967,15 @@ type BuildRequest struct {
 	// Empty means warn-only unless POKKUM_FAIL_ON_CVE is set.
 	FailOnCVE Severity
 
+	// FailOnUnfixed makes base-image findings with no available fix count
+	// toward FailOnCVE. False (the default) gates only on findings that have
+	// a fix — the `trivy --ignore-unfixed` contract — because an unpatched
+	// distro CVE (e.g. a glibc CRITICAL Debian has not fixed) would otherwise
+	// fail every build on that base with nothing the user can do about it.
+	// Unfixed findings are still reported and logged. Also honoured when
+	// POKKUM_FAIL_ON_UNFIXED is set; see ports.ThresholdExceeded.
+	FailOnUnfixed bool
+
 	// AllowIncompleteScan permits the build to succeed even if vulnerability database lookups fail.
 	AllowIncompleteScan bool
 
@@ -1017,6 +1052,7 @@ func (r *BuildRequest) Normalize() {
 			r.BaseImage.Preset = BaseImageDistrolessNode
 		default:
 			r.BaseImage.Preset = DefaultBaseImagePreset
+			r.BaseImage.PresetDefaulted = true
 		}
 	}
 	if r.BaseImage.Ref == "" {

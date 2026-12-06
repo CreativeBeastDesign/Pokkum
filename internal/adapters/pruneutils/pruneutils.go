@@ -147,6 +147,16 @@ type PruneOptions struct {
 	// its contents are packaged into a different layer entirely and including
 	// them here would duplicate them, not just fail to prune them.
 	ExcludeDirs []string
+
+	// ExcludeFiles lists slash-separated paths, relative to the tree, to omit
+	// as unreachable (see UnreachableModuleFiles). Pruning: ignored under
+	// NoPrune, and KeepPatterns still win.
+	ExcludeFiles []string
+
+	// StripSourcemaps omits every *.map file, even under NoPrune: the
+	// server tree is not pruned for junk, but its source maps are kept out
+	// of the image unless the build asked for them (KeepSourcemap).
+	StripSourcemaps bool
 }
 
 // PruneResult records what was pruned from a vendor directory tree: how many
@@ -417,14 +427,22 @@ type keepRule struct {
 // once instead of once per walked file. IsJunk (the package-level function) is
 // the one-shot equivalent and stays for callers with a single path to judge.
 type Matcher struct {
-	noPrune       bool
-	keepSourcemap bool
-	keeps         []keepRule
+	noPrune         bool
+	keepSourcemap   bool
+	stripSourcemaps bool
+	keeps           []keepRule
+	excludeFiles    map[string]bool
 }
 
 // NewMatcher compiles opts into a Matcher.
 func NewMatcher(opts PruneOptions) Matcher {
-	m := Matcher{noPrune: opts.NoPrune, keepSourcemap: opts.KeepSourcemap}
+	m := Matcher{noPrune: opts.NoPrune, keepSourcemap: opts.KeepSourcemap, stripSourcemaps: opts.StripSourcemaps && !opts.KeepSourcemap}
+	if len(opts.ExcludeFiles) > 0 {
+		m.excludeFiles = make(map[string]bool, len(opts.ExcludeFiles))
+		for _, f := range opts.ExcludeFiles {
+			m.excludeFiles[f] = true
+		}
+	}
 	if len(opts.KeepPatterns) > 0 {
 		m.keeps = make([]keepRule, 0, len(opts.KeepPatterns))
 		for _, k := range opts.KeepPatterns {
@@ -440,6 +458,9 @@ func NewMatcher(opts PruneOptions) Matcher {
 // a directory (matching itself is path/pattern based and works the same for
 // files and directories), but is not currently needed to decide the match.
 func (m *Matcher) IsJunk(relPath string, _ bool) bool {
+	if m.stripSourcemaps && strings.HasSuffix(relPath, ".map") {
+		return true
+	}
 	if m.noPrune {
 		return false
 	}
@@ -466,6 +487,10 @@ func (m *Matcher) IsJunk(relPath string, _ bool) bool {
 		}
 	}
 
+	if m.excludeFiles[normPath] {
+		return true
+	}
+
 	// Preserve source maps if KeepSourcemap is true
 	if m.keepSourcemap && strings.HasSuffix(normPath, ".map") && !strings.HasSuffix(normPath, ".d.ts.map") {
 		return false
@@ -489,7 +514,7 @@ func (m *Matcher) IsJunk(relPath string, _ bool) bool {
 func IsJunk(relPath string, isDir bool, opts PruneOptions) bool {
 	// Checked before NewMatcher so the disabled-pruning path stays free of
 	// even the keep-pattern classification it would never consult.
-	if opts.NoPrune {
+	if opts.NoPrune && !opts.StripSourcemaps {
 		return false
 	}
 	m := NewMatcher(opts)

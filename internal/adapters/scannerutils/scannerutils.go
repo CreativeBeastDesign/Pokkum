@@ -81,6 +81,10 @@ type CatalogPackage struct {
 	Architecture string      `json:"architecture,omitempty"`
 	License      string      `json:"license,omitempty"`
 	Source       string      `json:"source,omitempty"`
+	// SourceVersion is the source package's version when it differs from
+	// Version (dpkg's "Source: openssl (3.0.11-1)" form, used for binNMUs).
+	// Empty means the source version equals Version.
+	SourceVersion string `json:"source_version,omitempty"`
 	// Resolved reports whether Version is a concrete, pinned version (from a
 	// lockfile entry, an installed node_modules/<pkg>/package.json, or an OS
 	// package database, all of which only ever record what is actually
@@ -98,6 +102,23 @@ type CatalogPackage struct {
 	// defined constants and must never be relied upon as a stand-in for
 	// ScopeUnknown by omission.
 	Scope DependencyScope `json:"scope"`
+}
+
+// OSVQuery returns the package name and version an OSV.dev query must use.
+//
+// OSV keys Debian and Alpine advisories by SOURCE package ("openssl"), never by
+// the binary packages built from it ("libssl3", "openssl-provider-legacy"): a
+// query for a binary name returns an empty result rather than an error, so an
+// image whose only vulnerable package is a library looked clean. Every other
+// ecosystem (npm, ...) is queried under its own name.
+func (p CatalogPackage) OSVQuery() (name, version string) {
+	if (p.Type == PkgTypeDeb || p.Type == PkgTypeApk) && p.Source != "" {
+		if p.SourceVersion != "" {
+			return p.Source, p.SourceVersion
+		}
+		return p.Source, p.Version
+	}
+	return p.Name, p.Version
 }
 
 // DistroInfo records basic Linux distribution identification parsed from os-release.
@@ -153,6 +174,7 @@ func ParseDPKGStatus(r io.Reader) ([]CatalogPackage, error) {
 		status  string
 		arch    string
 		source  string
+		srcVer  string
 	)
 
 	flush := func() {
@@ -161,12 +183,13 @@ func ParseDPKGStatus(r io.Reader) ([]CatalogPackage, error) {
 			isInstalled := status == "" || strings.Contains(status, "installed")
 			if isInstalled {
 				packages = append(packages, CatalogPackage{
-					Name:         pkgName,
-					Version:      version,
-					Type:         PkgTypeDeb,
-					Architecture: arch,
-					Source:       source,
-					Resolved:     true,
+					Name:          pkgName,
+					Version:       version,
+					Type:          PkgTypeDeb,
+					Architecture:  arch,
+					Source:        source,
+					SourceVersion: srcVer,
+					Resolved:      true,
 					// OS packages have no project-declared dev/prod split --
 					// a dpkg database entry is, by definition, installed in
 					// the image. See DependencyScope's doc comment.
@@ -179,6 +202,7 @@ func ParseDPKGStatus(r io.Reader) ([]CatalogPackage, error) {
 		status = ""
 		arch = ""
 		source = ""
+		srcVer = ""
 	}
 
 	for scanner.Scan() {
@@ -212,7 +236,14 @@ func ParseDPKGStatus(r io.Reader) ([]CatalogPackage, error) {
 		case "Architecture":
 			arch = val
 		case "Source":
-			source = strings.Fields(val)[0]
+			// "openssl" or "openssl (3.0.11-1)": the parenthesised version is
+			// the source's own, which differs from the binary's on a binNMU.
+			if f := strings.Fields(val); len(f) > 0 {
+				source = f[0]
+				if len(f) > 1 {
+					srcVer = strings.Trim(f[1], "()")
+				}
+			}
 		}
 	}
 

@@ -41,6 +41,11 @@ const (
 	// root.Stat rather than growing without bound.
 	maxSidecarIndexEntries = 100_000
 
+	// maxFileIndexEntries bounds the startup file index the 304 fast path
+	// uses. Past it the fast path is disabled for that root (see
+	// servedRoot.files for the per-entry cost).
+	maxFileIndexEntries = 100_000
+
 	// maxCachedDirHandles bounds the per-root directory-handle cache (see
 	// servedRoot.dirs). Each entry costs one file descriptor, so this stays
 	// well under a container's typical 1024 fd limit while comfortably
@@ -108,6 +113,27 @@ type servedRoot struct {
 	// "no index available" — a nil or empty map cannot say which. When false,
 	// pickEncoding falls back to probing with root.Stat, exactly as before.
 	sidecarsIndexed bool
+
+	// files maps every entry the startup walk saw (root-relative slash path)
+	// to its kind: true for a regular file, false for anything else (a
+	// symlink, a device). It exists so the 304 fast path can resolve a request
+	// to the file it would serve without opening anything.
+	//
+	// Memory: one map entry per file, about len(path)+~48 bytes (string
+	// header, bool, bucket overhead). A typical SvelteKit build (a few
+	// thousand files, ~60-byte paths) costs a few hundred KB; the
+	// maxFileIndexEntries cap bounds the worst case near 10 MB. Sizes, mtimes
+	// and ETags are deliberately NOT stored: sizes come with the open handle,
+	// mtimes are pinned build epochs (no Last-Modified is sent), and ETags
+	// are content hashes filled lazily into fileETagCache on first serve,
+	// because hashing the whole tree at startup would delay readiness by a
+	// full read of the image.
+	files map[string]bool
+
+	// filesIndexed is true only when files is a complete snapshot (the walk
+	// finished without overflow or error). When false the fast path is off and
+	// every request takes the open-based path, exactly as before.
+	filesIndexed bool
 
 	// dirs caches an *os.Root per directory that has successfully served a
 	// file, keyed by that directory's root-relative slash path.
@@ -302,7 +328,7 @@ func openServedRoot(root string, log *slog.Logger) *servedRoot {
 		return sr
 	}
 	sr.root = h
-	sr.sidecars, sr.sidecarsIndexed = buildSidecarIndex(h, root, log)
+	sr.sidecars, sr.files, sr.sidecarsIndexed, sr.filesIndexed = buildSidecarIndex(h, root, log)
 	return sr
 }
 
@@ -332,9 +358,17 @@ func openServedRoot(root string, log *slog.Logger) *servedRoot {
 //
 // Only regular files are indexed. A symlink named "x.js.br" is skipped here,
 // and would in any case be refused by root.Open at serve time if it escaped.
-func buildSidecarIndex(root *os.Root, rootPath string, log *slog.Logger) (map[string]uint8, bool) {
-	idx := make(map[string]uint8, 64)
-	overflow := false
+//
+// The same walk also records every entry's kind into the file index
+// (servedRoot.files) for the 304 fast path. Unlike the sidecar index that one
+// IS consulted for a "no such file" verdict, but only to decide whether the
+// fast path may answer; every other outcome (a miss, an unknown kind, a
+// missing validator) falls through to the open-based path, so a stale entry
+// can at worst cost the fast path, never produce a wrong 404.
+func buildSidecarIndex(root *os.Root, rootPath string, log *slog.Logger) (idx map[string]uint8, files map[string]bool, sidecarsOK, filesOK bool) {
+	idx = make(map[string]uint8, 64)
+	files = make(map[string]bool, 256)
+	overflow, filesOverflow := false, false
 
 	err := fs.WalkDir(root.FS(), ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -342,7 +376,20 @@ func buildSidecarIndex(root *os.Root, rootPath string, log *slog.Logger) (map[st
 			// assets under it fall back to identity. Keep walking.
 			return nil //nolint:nilerr // deliberate: skip, do not abort
 		}
-		if d.IsDir() || !d.Type().IsRegular() {
+		if d.IsDir() {
+			return nil
+		}
+		if !filesOverflow {
+			if len(files) >= maxFileIndexEntries {
+				filesOverflow = true
+				if overflow {
+					return fs.SkipAll
+				}
+			} else {
+				files[p] = d.Type().IsRegular()
+			}
+		}
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		ext := path.Ext(p)
@@ -362,7 +409,13 @@ func buildSidecarIndex(root *os.Root, rootPath string, log *slog.Logger) (map[st
 		}
 		if _, seen := idx[base]; !seen && len(idx) >= maxSidecarIndexEntries {
 			overflow = true
-			return fs.SkipAll
+			if filesOverflow {
+				return fs.SkipAll
+			}
+			return nil
+		}
+		if overflow {
+			return nil
 		}
 		idx[base] |= bit
 		return nil
@@ -370,15 +423,22 @@ func buildSidecarIndex(root *os.Root, rootPath string, log *slog.Logger) (map[st
 	if err != nil {
 		log.Warn("sidecar index could not be built; falling back to per-request probing",
 			"root", rootPath, "error", err)
-		return nil, false
+		return nil, nil, false, false
+	}
+	if filesOverflow {
+		log.Warn("file index exceeded its entry cap; the 304 fast path is disabled for this root",
+			"root", rootPath, "cap", maxFileIndexEntries)
+		files, filesOK = nil, false
+	} else {
+		filesOK = true
 	}
 	if overflow {
 		log.Warn("sidecar index exceeded its entry cap; falling back to per-request probing",
 			"root", rootPath, "cap", maxSidecarIndexEntries)
-		return nil, false
+		return nil, files, false, filesOK
 	}
-	log.Debug("sidecar index built", "root", rootPath, "assets_with_sidecars", len(idx))
-	return idx, true
+	log.Debug("sidecar index built", "root", rootPath, "assets_with_sidecars", len(idx), "files", len(files))
+	return idx, files, true, filesOK
 }
 
 // configureFallback locates the configured fallback file inside one of the
@@ -460,6 +520,10 @@ func (s *staticServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	rel, err := cleanRelPath(r.URL.Path)
 	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+
+	if s.notModifiedFast(w, r, rel) {
 		return
 	}
 
@@ -708,6 +772,143 @@ func (s *staticServer) tryServe(w http.ResponseWriter, r *http.Request, sr *serv
 	return true
 }
 
+// notModifiedFast answers a conditional GET/HEAD with 304 without opening any
+// file, and reports whether it did. It fires only when everything needed is
+// already in memory: the startup file index resolves the request to a regular
+// file (with the same candidate precedence as tryServe), and the ETag of the
+// representation that would be served is already in fileETagCache (it is
+// filled by the first full serve of that file, not at startup). Anything else
+// returns false and the request takes the open-based path unchanged, so a 304
+// is only ever produced for a validator this process itself computed.
+//
+// Only If-None-Match is evaluated. If-Modified-Since is intentionally
+// unsupported (see serveFile): no Last-Modified is ever sent, so a client has
+// no date to echo back.
+//
+// SPA fallback responses are never answered here: the fallback re-validates
+// its containment on every serve (fallbackFileOK), which this path would skip.
+func (s *staticServer) notModifiedFast(w http.ResponseWriter, r *http.Request, rel string) bool {
+	inm := r.Header.Get("If-None-Match")
+	if inm == "" {
+		return false
+	}
+	for _, sr := range s.roots {
+		if sr.root == nil {
+			continue // matches nothing, same as tryServe
+		}
+		if !sr.filesIndexed {
+			return false // cannot rule this root out; slow path decides
+		}
+		servedRel, verdict := sr.resolveIndexed(rel)
+		switch verdict {
+		case indexMiss:
+			continue
+		case indexUnknown:
+			return false
+		}
+		bodyRel, enc := servedRel, ""
+		if encRel, e := s.pickEncoding(r, sr, servedRel); e != "" {
+			bodyRel, enc = encRel, e
+		}
+		v, ok := fileETagCache.Load(sr.etagKey(bodyRel))
+		if !ok {
+			return false
+		}
+		etag := v.(fileETagEntry).etag
+		if !ifNoneMatchMatches(inm, etag) {
+			return false // not a 304: the slow path builds the full response
+		}
+		h := w.Header()
+		setServeHeaders(h, servedRel, enc, false)
+		h.Set("ETag", `"`+etag+`"`)
+		w.WriteHeader(http.StatusNotModified)
+		return true
+	}
+	return false
+}
+
+type indexVerdict uint8
+
+const (
+	indexMiss    indexVerdict = iota // the index proves no candidate exists in this root
+	indexHit                         // a regular file is the answer
+	indexUnknown                     // a non-regular entry is involved; let the open path decide
+)
+
+// resolveIndexed mirrors tryServe's candidate order against the file index:
+// the exact file, then "<rel>.html", then "<rel>/index.html" (which implies
+// rel is a directory). Non-regular entries (symlinks) yield indexUnknown so
+// the open path applies its containment rules to them.
+func (sr *servedRoot) resolveIndexed(rel string) (string, indexVerdict) {
+	if rel != "" {
+		if reg, ok := sr.files[rel]; ok {
+			if reg {
+				return rel, indexHit
+			}
+			return "", indexUnknown
+		}
+		if reg, ok := sr.files[rel+".html"]; ok {
+			if reg {
+				return rel + ".html", indexHit
+			}
+			return "", indexUnknown
+		}
+	}
+	idx := path.Join(rel, indexFile)
+	if reg, ok := sr.files[idx]; ok {
+		if reg {
+			return idx, indexHit
+		}
+		return "", indexUnknown
+	}
+	return "", indexMiss
+}
+
+// setServeHeaders sets every response header that depends only on the
+// identity path, the chosen encoding and the fallback flag. It is shared by
+// serveFile and the 304 fast path so a 304 carries byte-for-byte the headers a
+// 200 would (ETag aside, which the caller sets).
+func setServeHeaders(h http.Header, rel, enc string, isFallback bool) {
+	// Content-Type comes from the IDENTITY path's extension, never the
+	// sidecar's: a ".js.br" body is still application/javascript, described by
+	// Content-Encoding: br.
+	ctype := mime.TypeByExtension(path.Ext(rel))
+	if ctype == "" {
+		ctype = "application/octet-stream"
+	}
+
+	if enc != "" {
+		h.Set("Content-Encoding", enc)
+	}
+	// Vary: Accept-Encoding on every sidecar-ELIGIBLE file, not only on the
+	// responses that actually carried a sidecar.
+	//
+	// Setting it only alongside Content-Encoding was a cache-correctness bug.
+	// The ETag is computed over the bytes actually served, so the identity and
+	// brotli representations of one asset have different ETags; without Vary
+	// on the identity response a shared cache or CDN is entitled to hand that
+	// stored identity response (and its identity ETag) to a brotli-capable
+	// client. The client then revalidates with an If-None-Match the origin
+	// cannot match against the brotli body it would serve, and gets a full 200
+	// where a 304 was available — on every request, for as long as the entry
+	// lives.
+	//
+	// It is gated on eligibility rather than set unconditionally so assets
+	// that can never have a sidecar (images, .woff2, video) are not needlessly
+	// split across cache keys.
+	if isPrecompressibleExt(rel) {
+		h.Set("Vary", "Accept-Encoding")
+	}
+	h.Set("Content-Type", ctype)
+	h.Set("Cache-Control", cachePolicy(rel, isFallback))
+	// Range is fully implemented below (parseSingleRange/writeRange), so say
+	// so. Without this header a client that probes for range support before
+	// using it — video players, resumable downloaders, some CDNs — falls back
+	// to refetching whole files.
+	h.Set("Accept-Ranges", "bytes")
+
+}
+
 // serveFile streams one regular file with negotiation. f is an already-open,
 // already-contained handle for rel under sr (see openInRoot) positioned at
 // offset 0, and serveFile takes ownership of it: it is closed on every return
@@ -743,44 +944,8 @@ func (s *staticServer) serveFile(w http.ResponseWriter, r *http.Request, sr *ser
 		}
 	}
 
-	// Content-Type comes from the IDENTITY path's extension, never the
-	// sidecar's: a ".js.br" body is still application/javascript, described by
-	// Content-Encoding: br.
-	ctype := mime.TypeByExtension(path.Ext(rel))
-	if ctype == "" {
-		ctype = "application/octet-stream"
-	}
-
 	h := w.Header()
-	if enc != "" {
-		h.Set("Content-Encoding", enc)
-	}
-	// Vary: Accept-Encoding on every sidecar-ELIGIBLE file, not only on the
-	// responses that actually carried a sidecar.
-	//
-	// Setting it only alongside Content-Encoding was a cache-correctness bug.
-	// The ETag is computed over the bytes actually served, so the identity and
-	// brotli representations of one asset have different ETags; without Vary
-	// on the identity response a shared cache or CDN is entitled to hand that
-	// stored identity response (and its identity ETag) to a brotli-capable
-	// client. The client then revalidates with an If-None-Match the origin
-	// cannot match against the brotli body it would serve, and gets a full 200
-	// where a 304 was available — on every request, for as long as the entry
-	// lives.
-	//
-	// It is gated on eligibility rather than set unconditionally so assets
-	// that can never have a sidecar (images, .woff2, video) are not needlessly
-	// split across cache keys.
-	if isPrecompressibleExt(rel) {
-		h.Set("Vary", "Accept-Encoding")
-	}
-	h.Set("Content-Type", ctype)
-	h.Set("Cache-Control", cachePolicy(rel, isFallback))
-	// Range is fully implemented below (parseSingleRange/writeRange), so say
-	// so. Without this header a client that probes for range support before
-	// using it — video players, resumable downloaders, some CDNs — falls back
-	// to refetching whole files.
-	h.Set("Accept-Ranges", "bytes")
+	setServeHeaders(h, rel, enc, isFallback)
 
 	// Strong ETag over the bytes actually served, so Range, Content-Encoding
 	// and precondition matches stay consistent with the payload.

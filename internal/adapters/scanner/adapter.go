@@ -42,6 +42,12 @@ type Adapter struct {
 
 	mu    sync.Mutex
 	cache map[string][]ports.Vulnerability
+
+	// records memoises full OSV records by id+modified (see fullRecord):
+	// one CVE matches every binary built from a source package, and every
+	// platform of a multi-arch build, so it is fetched once per process.
+	recMu   sync.Mutex
+	records map[string]osvVulnRecord
 }
 
 // NewAdapter constructs a Scanner Adapter.
@@ -54,6 +60,7 @@ func NewAdapter(logger *slog.Logger) *Adapter {
 		client:     &http.Client{Timeout: 10 * time.Second},
 		osvBaseURL: defaultOSVBaseURL,
 		cache:      make(map[string][]ports.Vulnerability),
+		records:    make(map[string]osvVulnRecord),
 	}
 }
 
@@ -202,23 +209,41 @@ func (s *Adapter) Scan(ctx context.Context, req ports.ScanRequest) (ports.ScanRe
 	allFound = append(allFound, toolchainAdvisories...)
 
 	maxSev := ports.SeverityLow
-	failed := false
+	var maxFixable, maxUnfixed ports.Severity
 	var exempted []ports.Vulnerability
-	var countedTowardThreshold int
+	var unfixedCount, overFixable, overUnfixed int
 
 	for _, adv := range allFound {
 		if activeVEXExemption(adv, req.VEXExemptions, req.Now) {
 			exempted = append(exempted, adv)
 			continue
 		}
-		countedTowardThreshold++
 		if adv.Severity.Rank() > maxSev.Rank() {
 			maxSev = adv.Severity
 		}
-		if adv.Severity.Rank() >= req.FailOn.Rank() {
-			failed = true
+		over := adv.Severity.Rank() >= req.FailOn.Rank()
+		if adv.Fixable() {
+			if adv.Severity.Rank() > maxFixable.Rank() {
+				maxFixable = adv.Severity
+			}
+			if over {
+				overFixable++
+			}
+			continue
+		}
+		unfixedCount++
+		if adv.Severity.Rank() > maxUnfixed.Rank() {
+			maxUnfixed = adv.Severity
+		}
+		if over {
+			overUnfixed++
 		}
 	}
+	// One decision, shared with the build pipeline's reused-scan and
+	// offline cached-audit paths: by default only findings that HAVE a fix
+	// count (policy "B", `trivy --ignore-unfixed`); FailOnUnfixed restores
+	// the strict gate. Unfixed findings stay in Vulnerabilities either way.
+	failed := ports.ThresholdExceeded(maxFixable, maxUnfixed, req.FailOn, req.FailOnUnfixed)
 
 	res := ports.ScanResult{
 		Target:                  target,
@@ -229,10 +254,20 @@ func (s *Adapter) Scan(ctx context.Context, req ports.ScanRequest) (ports.ScanRe
 		Incomplete:              incomplete,
 		Warnings:                warnings,
 		ExemptedVulnerabilities: exempted,
+		MaxFixableSeverity:      maxFixable,
+		MaxUnfixedSeverity:      maxUnfixed,
+		UnfixedCount:            unfixedCount,
 	}
 
 	if failed {
-		return res, fmt.Errorf("scanner: %d vulnerability(ies) exceed threshold %s: %w", countedTowardThreshold, req.FailOn, core.ErrVulnerabilityThresholdExceeded)
+		if req.FailOnUnfixed {
+			return res, fmt.Errorf("scanner: %d vulnerability(ies) exceed threshold %s (%d of them with no available fix, counted because of --fail-on-unfixed): %w", overFixable+overUnfixed, req.FailOn, overUnfixed, core.ErrVulnerabilityThresholdExceeded)
+		}
+		return res, fmt.Errorf("scanner: %d fixable vulnerability(ies) exceed threshold %s: %w", overFixable, req.FailOn, core.ErrVulnerabilityThresholdExceeded)
+	}
+	if overUnfixed > 0 {
+		s.logger.WarnContext(ctx, "scanner: vulnerabilities with no available fix are at or above the threshold but do not fail it (pass --fail-on-unfixed to count them)",
+			"target", target, "unfixed", overUnfixed, "threshold", req.FailOn, "maxUnfixedSeverity", maxUnfixed)
 	}
 
 	// A scan that silently degraded to "0 vulnerabilities" because a
@@ -385,9 +420,12 @@ func (s *Adapter) scanImageOrTarball(ctx context.Context, target string, offline
 	var queries []osvQueryItem
 	for _, p := range packages {
 		if p.Ecosystem != "" && p.Version != "" {
+			name, version := p.OSVQuery()
 			queries = append(queries, osvQueryItem{
-				Package: osvPackageItem{Name: p.Name, Ecosystem: p.Ecosystem},
-				Version: p.Version,
+				Package:  osvPackageItem{Name: name, Ecosystem: p.Ecosystem},
+				Version:  version,
+				reportAs: p.Name,
+				reportV:  p.Version,
 			})
 		}
 	}
@@ -469,6 +507,13 @@ type osvPackageItem struct {
 type osvQueryItem struct {
 	Package osvPackageItem `json:"package"`
 	Version string         `json:"version,omitempty"`
+
+	// reportAs/reportV name the package a finding is reported against when
+	// it differs from the queried one: an OS binary package ("libssl3") is
+	// queried under its source ("openssl"), but the image contains, and
+	// trivy and the SBOM name, the binary. Empty means the query's own.
+	reportAs string
+	reportV  string
 }
 
 type osvBatchRequest struct {
@@ -483,6 +528,7 @@ type osvBatchResponse struct {
 
 type osvVulnRecord struct {
 	ID               string              `json:"id"`
+	Modified         string              `json:"modified,omitempty"`
 	Summary          string              `json:"summary"`
 	Details          string              `json:"details"`
 	DatabaseSpecific map[string]any      `json:"database_specific"`
@@ -496,8 +542,9 @@ type osvSeverityRecord struct {
 }
 
 type osvAffectedRecord struct {
-	Package osvPackageItem `json:"package"`
-	Ranges  []osvRange     `json:"ranges"`
+	Package           osvPackageItem `json:"package"`
+	Ranges            []osvRange     `json:"ranges"`
+	EcosystemSpecific map[string]any `json:"ecosystem_specific,omitempty"`
 }
 
 type osvRange struct {
@@ -558,6 +605,10 @@ func (s *Adapter) queryOSVBatch(ctx context.Context, queries []osvQueryItem) ([]
 			return nil, err
 		}
 
+		if err := s.prefetchRecords(ctx, batchRes); err != nil {
+			return nil, err
+		}
+
 		for qIdx, res := range batchRes.Results {
 			if qIdx >= len(chunk) {
 				break
@@ -567,18 +618,28 @@ func (s *Adapter) queryOSVBatch(ctx context.Context, queries []osvQueryItem) ([]
 			// not follow. Excluded at this site rather than disabling G602
 			// repo-wide, where it could catch a genuine unguarded index.
 			query := chunk[qIdx]
-			for _, v := range res.Vulns {
-				sev := parseOSVSeverity(v)
-				fixed := extractFixedVersion(v, query.Package.Name)
+			for _, thin := range res.Vulns {
+				// querybatch returns only {id, modified} per match: severity,
+				// affected ranges and summary exist only on the full record.
+				v, err := s.fullRecord(ctx, thin)
+				if err != nil {
+					return nil, err
+				}
+				sev := severityFor(v, query.Package)
+				fixed := extractFixedVersion(v, query.Package.Name, query.Package.Ecosystem)
 				title := v.Summary
 				if title == "" {
 					title = v.ID
 				}
+				pkg, ver := query.Package.Name, query.Version
+				if query.reportAs != "" {
+					pkg, ver = query.reportAs, query.reportV
+				}
 				allVulns = append(allVulns, ports.Vulnerability{
 					ID:           v.ID,
 					Severity:     sev,
-					Package:      query.Package.Name,
-					Version:      query.Version,
+					Package:      pkg,
+					Version:      ver,
 					FixedVersion: fixed,
 					Title:        title,
 					Description:  v.Details,
@@ -623,6 +684,10 @@ func parseOSVSeverity(v osvVulnRecord) ports.Severity {
 		}
 	}
 
+	if sev, ok := cvssSeverity(v.Severity); ok {
+		return sev
+	}
+
 	for _, sRecord := range v.Severity {
 		if sRecord.Score != "" {
 			if score, err := strconv.ParseFloat(sRecord.Score, 64); err == nil {
@@ -643,9 +708,17 @@ func parseOSVSeverity(v osvVulnRecord) ports.Severity {
 	return ports.SeverityMedium
 }
 
-func extractFixedVersion(v osvVulnRecord, pkgName string) string {
+// extractFixedVersion returns the first fixed event of the affected entry for
+// pkgName in ecosystem. Matching the ecosystem matters for distro records: one
+// DEBIAN-CVE record lists openssl for Debian:12, :13 and :14 with a different
+// fix each, and a name-only match reported Debian 13's fix for a Debian 12
+// package. An empty ecosystem on either side matches any.
+func extractFixedVersion(v osvVulnRecord, pkgName, ecosystem string) string {
 	for _, aff := range v.Affected {
 		if aff.Package.Name != "" && aff.Package.Name != pkgName {
+			continue
+		}
+		if !sameEcosystem(aff.Package.Ecosystem, ecosystem) {
 			continue
 		}
 		for _, r := range aff.Ranges {

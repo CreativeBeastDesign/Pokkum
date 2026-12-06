@@ -16,6 +16,10 @@
 # Environment overrides:
 #   POKKUM_VERSION      version to install (default: latest release), e.g. v1.0.1
 #   POKKUM_INSTALL_DIR  destination directory (default: /usr/local/bin)
+#   POKKUM_ARCHIVE_CACHE  directory to keep downloaded release archives in
+#                       (used by the GitHub Action's cache). A cached archive
+#                       is verified against checksums.txt like a download, and
+#                       replaced by a fresh download if it does not match.
 #
 # POSIX sh on purpose: this runs under whatever /bin/sh the machine has.
 
@@ -103,18 +107,32 @@ tmp="$(mktemp -d)"
 trap "rm -rf '$tmp'" EXIT INT TERM
 
 # --- download ---------------------------------------------------------------
-info "downloading $archive"
-download "$base_url/$archive" "$tmp/$archive" ||
-	die "could not download $base_url/$archive — check that version v$bare_version exists and publishes a build for $os/$arch."
-
+# checksums.txt is always fetched fresh: it is what a cached archive is
+# verified against, so it must not come from the same cache.
 info "downloading checksums.txt"
 download "$base_url/checksums.txt" "$tmp/checksums.txt" ||
 	die "could not download the checksums file for v$bare_version, so the archive cannot be verified. Refusing to install unverified bytes."
 
-# --- verify -----------------------------------------------------------------
 expected="$(sed -n "s/^\([0-9a-f]\{64\}\)[[:space:]][[:space:]]*${archive}\$/\1/p" "$tmp/checksums.txt" | head -n 1)"
 [ -n "$expected" ] || die "checksums.txt for v$bare_version contains no entry for $archive. Refusing to install unverified bytes."
 
+cache="${POKKUM_ARCHIVE_CACHE:-}"
+if [ -n "$cache" ] && [ -f "$cache/$archive" ]; then
+	if [ "$(sha256_of "$cache/$archive")" = "$expected" ]; then
+		info "using cached $archive"
+		cp "$cache/$archive" "$tmp/$archive"
+	else
+		info "cached $archive does not match checksums.txt; discarding it"
+		rm -f "$cache/$archive"
+	fi
+fi
+if [ ! -f "$tmp/$archive" ]; then
+	info "downloading $archive"
+	download "$base_url/$archive" "$tmp/$archive" ||
+		die "could not download $base_url/$archive — check that version v$bare_version exists and publishes a build for $os/$arch."
+fi
+
+# --- verify -----------------------------------------------------------------
 actual="$(sha256_of "$tmp/$archive")"
 if [ "$actual" != "$expected" ]; then
 	printf 'pokkum installer: CHECKSUM MISMATCH for %s\n  expected %s\n  actual   %s\nRefusing to install. The download may be corrupt or tampered with.\n' \
@@ -122,6 +140,10 @@ if [ "$actual" != "$expected" ]; then
 	exit 1
 fi
 info "sha256 verified"
+if [ -n "$cache" ]; then
+	mkdir -p "$cache" && cp "$tmp/$archive" "$cache/$archive" ||
+		info "could not write $cache/$archive; continuing without caching it"
+fi
 
 # --- unpack -----------------------------------------------------------------
 tar -xzf "$tmp/$archive" -C "$tmp" || die "could not extract $archive."

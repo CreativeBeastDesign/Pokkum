@@ -5,7 +5,7 @@
     {
       "mediaType": "application/vnd.oci.image.manifest.v1+json",
       "size": 1174,
-      "digest": "sha256:e426acd284365ab71677c76c5a2b1669e01c2d2b97483790f75d4f8d342962d1",
+      "digest": "sha256:e63207b77e87a704416064688114aa36c6ce1ce2e06a11f1de5d527bf52fab8d",
       "platform": {
         "architecture": "amd64",
         "os": "linux"
@@ -15,7 +15,7 @@
     {
       "mediaType": "application/vnd.oci.image.manifest.v1+json",
       "size": 1174,
-      "digest": "sha256:b409a5cebad541dfac1140908bf886c78adb6c4815c1de1f18f0e7640883ef4e",
+      "digest": "sha256:5828525f2c2751dc56e259d88c1958cecd6a039a45bf7cfcfa8e7ca9f10b7135",
       "platform": {
         "architecture": "arm64",
         "os": "linux"

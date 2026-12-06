@@ -110,10 +110,12 @@ func TestBuild_StrategyDispatch(t *testing.T) {
 			wantCreatedBy: []string{
 				"pokkum: add " + ports.BunBinaryPath,
 				historySupervisorCreatedBy,
-				"pokkum: add /app/server",
-				"pokkum: add " + ports.AppClientDirPrefix,
+				// Least volatile first (2026-12-06): dependency trees before
+				// the app's own output.
 				"pokkum: add " + ports.AppVendorDirPrefix,
 				"pokkum: add " + ports.AppNativeDirPrefix,
+				"pokkum: add /app/server",
+				"pokkum: add " + ports.AppClientDirPrefix,
 				"pokkum: add " + ports.AppPrerenderedDirPrefix,
 			},
 			wantEnv: map[string]string{
@@ -509,7 +511,7 @@ func TestBuild_PrecompressionFormatsPerStrategy(t *testing.T) {
 		}
 	})
 
-	t.Run("static: gzip/brotli/zstd all present", func(t *testing.T) {
+	t.Run("static: gzip/brotli present, no zstd", func(t *testing.T) {
 		req := newRequest(t, ports.LinuxAMD64)
 		req.Strategy = ports.StrategyStatic
 		req.StaticServer = []byte("fake-pokkum-static-binary")
@@ -522,10 +524,13 @@ func TestBuild_PrecompressionFormatsPerStrategy(t *testing.T) {
 		}
 
 		names := allTarMemberNames(t, img)
-		for _, suffix := range []string{".gz", ".br", ".zst"} {
+		for _, suffix := range []string{".gz", ".br"} {
 			if !hasSuffixAmong(names, suffix) {
-				t.Errorf("no %s sidecar found in a static-strategy build; pokkum-static negotiates all three formats", suffix)
+				t.Errorf("no %s sidecar found in a static-strategy build", suffix)
 			}
+		}
+		if hasSuffixAmong(names, ".zst") {
+			t.Error("found a .zst sidecar in a static-strategy build; pokkum-static prefers br and gzip, so it is dead weight")
 		}
 	})
 }

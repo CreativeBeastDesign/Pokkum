@@ -89,14 +89,24 @@ import (
 // substantive difference is the supervisor layer's ModTime (2023-11-14 ->
 // 1970-01-01) and the digests that derive from it; every label, annotation,
 // env var and history CreatedBy string is unchanged.
+//
+// # 2026-12-05 update: cached layers compressed at gzip BestCompression
+//
+// goldenSupervisorLayerDigest, goldenManifestDigest and goldenIndexDigest moved;
+// every diffID and goldenConfigDigest did NOT. The supervisor layer's tar is
+// byte-identical; only its gzip stream changed (effortCached, see effort.go).
+// Confirmed by setting effortCached back to gzip.BestSpeed: the previous values
+// pass exactly. That check is only meaningful because TestMain now points
+// POKKUM_CACHE_DIR at a temp dir; before, the developer's warm layer cache
+// answered and the old level's bytes came back whatever the code said.
 const (
 	goldenSupervisorLayerDiffID = "sha256:63041eb6fe4836c3a90ce0d40dcf3ccd7db094a0b3ed104c4e6c911f48778f74"
-	goldenSupervisorLayerDigest = "sha256:8ead9ea773a6f603898992e1dbc6974ab1dfb85fcdc9ccbd95f15ae021db343d"
+	goldenSupervisorLayerDigest = "sha256:6af856182192352d6e5d16943817eb9946772bbe1396214073382e887688622b"
 	goldenAppLayerDiffID        = "sha256:444f537f1513ae1971fb23beaec92dd1fb046f8c533d411518d421ad94707602"
 	goldenAppLayerDigest        = "sha256:f145163ebb449b41bb6c46cf894839aabb2c80e937a8185c124ce234610fe62a"
 	goldenConfigDigest          = "sha256:8f8ec8b8c941d1b6189abb865aa4bfa3afa721baaef89ad34e0425b793d67037"
-	goldenManifestDigest        = "sha256:e988fbeda7c518717e15cef3433b6cd4f8360ecd60a00bb7df9454501dd45ebb"
-	goldenIndexDigest           = "sha256:c1d32be58c537e4a717156f8c673adce5fafaa8611c5400ee5933a4c73b5811f"
+	goldenManifestDigest        = "sha256:4e221d084c179a1ef32053dea5949ede7b34f22675b97f6f852aaec7a2537a73"
+	goldenIndexDigest           = "sha256:5cf9199da51cd93c247f951a62322451adeb6cddfef31000d28e7c03a319b3fa"
 )
 
 func TestGoldenImageDigests(t *testing.T) {

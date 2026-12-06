@@ -6,7 +6,7 @@
   "type": "object",
   "properties": {
     "base": {
-      "description": "Base image tier: one of the built-in presets (\"distroless\", \"chainguard\", \"distroless-node\") or an explicit image reference (e.g. \"registry/repo:tag\" or \"repo@sha256:...\"), which core.ParseBaseImageSpec treats as a custom base. Not restricted to an enum here for that reason.",
+      "description": "Base image tier: one of the built-in presets (\"distroless\", \"distroless-nossl\", \"chainguard\", \"chainguard-static\", \"distroless-node\") or an explicit image reference (e.g. \"registry/repo:tag\" or \"repo@sha256:...\"), which core.ParseBaseImageSpec treats as a custom base. Not restricted to an enum here for that reason.",
       "type": "string"
     },
     "build": {
@@ -218,7 +218,7 @@
         "type": "object",
         "properties": {
           "base": {
-            "description": "Base image tier: one of the built-in presets (\"distroless\", \"chainguard\", \"distroless-node\") or an explicit image reference (e.g. \"registry/repo:tag\" or \"repo@sha256:...\"), which core.ParseBaseImageSpec treats as a custom base. Not restricted to an enum here for that reason.",
+            "description": "Base image tier: one of the built-in presets (\"distroless\", \"distroless-nossl\", \"chainguard\", \"chainguard-static\", \"distroless-node\") or an explicit image reference (e.g. \"registry/repo:tag\" or \"repo@sha256:...\"), which core.ParseBaseImageSpec treats as a custom base. Not restricted to an enum here for that reason.",
             "type": "string"
           },
           "build": {
@@ -488,6 +488,9 @@
                   "critical"
                 ]
               },
+              "fail_on_unfixed": {
+                "type": "boolean"
+              },
               "verify_base": {
                 "type": "boolean"
               },
@@ -599,6 +602,9 @@
             "high",
             "critical"
           ]
+        },
+        "fail_on_unfixed": {
+          "type": "boolean"
         },
         "verify_base": {
           "type": "boolean"

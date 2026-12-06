@@ -68,8 +68,21 @@ roots listed in `POKKUM_STATIC_ROOTS` (set by the packager to
   for reproducibility, so a mtime-derived validator would be constant across
   every build. Found by executing `paranoid-testing-guide.md`'s static
   section rather than reading it. See `Lessons.md`'s 2026-08-19 entry.
-- `Content-Encoding` negotiation against the `.gz`/`.br`/`.zst` sidecars that
-  `precompressutils` generates at build time.
+- 304 fast path: at startup each served root is walked once into an in-memory
+  index (path -> regular file or not, about `len(path)+48` bytes per file,
+  capped at 100k entries per root, past which the fast path is simply off).
+  A conditional `GET`/`HEAD` whose `If-None-Match` matches an ETag the process
+  already computed (the first full serve of a file fills it; nothing is hashed
+  at startup) is answered `304` straight from memory, with the same headers
+  as the open-based path and no `open`/`fstat` at all (about 28 us to under
+  1 us in `BenchmarkStaticServer_Request/conditional_304`). Anything the index
+  cannot prove (cold ETag, mismatch, a symlink, a path not in the index, the
+  SPA fallback) takes the unchanged open-based path, so 404s, the fallback,
+  directory-index handling and traversal protection behave as before. Any
+  subset of `.br`/`.gz`/`.zst` sidecars per file is served correctly.
+- `Content-Encoding` negotiation (br, then gzip, then zstd) against the `.br`/`.gz`
+  sidecars `precompressutils` generates at build time. A `.zst` sidecar is still
+  honoured if one exists, but Pokkum stopped generating them on 2026-12-05.
 - Immutable cache headers on hashed/versioned assets.
 - Health/readiness probes on `POKKUM_PROBE_PORT` (default `8081`), graceful
   shutdown on `SIGTERM`/`SIGINT`.

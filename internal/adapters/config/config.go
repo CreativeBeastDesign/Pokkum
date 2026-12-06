@@ -264,6 +264,10 @@ func (m *Manager) ApplyProfile(base *ports.ProjectConfig, profileName string) (*
 		val := *profile.Security.AllowIncompleteScans
 		merged.Security.AllowIncompleteScans = &val
 	}
+	if profile.Security.FailOnUnfixed != nil {
+		val := *profile.Security.FailOnUnfixed
+		merged.Security.FailOnUnfixed = &val
+	}
 	if len(profile.Security.AllowSecretPatterns) > 0 {
 		merged.Security.AllowSecretPatterns = append([]string{}, profile.Security.AllowSecretPatterns...)
 	}
@@ -355,6 +359,18 @@ func (m *Manager) GenerateDefault(opts ports.InitConfigOptions) *ports.ProjectCo
 		}
 	}
 
+	// The default base is written as no base at all. An explicit
+	// `base: distroless` is an instruction — it pins cc-debian12 — while an
+	// absent one lets each build pick the right default: the lean
+	// distroless-nossl when nothing shipped needs more than glibc, and
+	// chainguard/static for `strategy: static`. Writing the default out
+	// (as init did until 2026-12-05) silently opted every generated project
+	// out of both, and put static projects on cc-debian12.
+	writtenBase := basePreset
+	if writtenBase == string(ports.BaseImageDistroless) {
+		writtenBase = ""
+	}
+
 	cfg := &ports.ProjectConfig{
 		Version: ports.ConfigSchemaVersion,
 		Docker: ports.DockerConfig{
@@ -362,7 +378,7 @@ func (m *Manager) GenerateDefault(opts ports.InitConfigOptions) *ports.ProjectCo
 		},
 		Strategy:  strategy,
 		Runtime:   runtime,
-		Base:      basePreset,
+		Base:      writtenBase,
 		Platforms: []string{"linux/amd64", "linux/arm64"},
 		Security: ports.SecurityConfig{
 			FailOnCVE: opts.FailOnCVE,
@@ -524,6 +540,10 @@ func deepCopyProjectConfig(src *ports.ProjectConfig) *ports.ProjectConfig {
 	if src.Security.AllowIncompleteScans != nil {
 		v := *src.Security.AllowIncompleteScans
 		dst.Security.AllowIncompleteScans = &v
+	}
+	if src.Security.FailOnUnfixed != nil {
+		v := *src.Security.FailOnUnfixed
+		dst.Security.FailOnUnfixed = &v
 	}
 	if len(src.Security.AllowSecretPatterns) > 0 {
 		dst.Security.AllowSecretPatterns = append([]string{}, src.Security.AllowSecretPatterns...)

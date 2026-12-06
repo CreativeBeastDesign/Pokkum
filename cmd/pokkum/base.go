@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -85,7 +86,9 @@ func runBaseUpdate(ctx context.Context, logger *slog.Logger, flags *baseUpdateFl
 
 	presetsToUpdate := []ports.BaseImagePreset{
 		ports.BaseImageDistroless,
+		ports.BaseImageDistrolessNoSSL,
 		ports.BaseImageChainguard,
+		ports.BaseImageChainguardStatic,
 		ports.BaseImageDistrolessNode,
 	}
 
@@ -168,7 +171,7 @@ func runBaseCheck(ctx context.Context, logger *slog.Logger, args []string) error
 		auditInfo := ""
 		if entry.LastScannedAt != "" {
 			if entry.VulnerabilitiesCount > 0 {
-				auditInfo = fmt.Sprintf(" (scanned %s: %d vulns, max: %s)", entry.LastScannedAt, entry.VulnerabilitiesCount, entry.MaxSeverity)
+				auditInfo = fmt.Sprintf(" (scanned %s: %s)", entry.LastScannedAt, baseAuditSummary(entry))
 			} else {
 				auditInfo = fmt.Sprintf(" (scanned %s: 0 vulns)", entry.LastScannedAt)
 			}
@@ -182,4 +185,25 @@ func runBaseCheck(ctx context.Context, logger *slog.Logger, args []string) error
 	}
 
 	return nil
+}
+
+// baseAuditSummary describes a lock entry's recorded audit the way the
+// --fail-on-cve gate reads it: by default only findings with an available
+// fix fail a build, so the fixable maximum comes first and unfixed findings
+// are listed apart. A record that does not describe the same audit as
+// max_severity (or a lock that predates records) shows the plain maximum.
+func baseAuditSummary(entry ports.BaseLockEntry) string {
+	rec := entry.Scan
+	if rec == nil || !strings.EqualFold(string(rec.MaxSeverity), entry.MaxSeverity) {
+		return fmt.Sprintf("%d vulns, max: %s", entry.VulnerabilitiesCount, entry.MaxSeverity)
+	}
+	fixable := string(rec.MaxFixableSeverity)
+	if fixable == "" {
+		fixable = "none"
+	}
+	out := fmt.Sprintf("%d vulns, max fixable: %s", entry.VulnerabilitiesCount, fixable)
+	if rec.UnfixedCount > 0 {
+		out += fmt.Sprintf(", %d with no fix (max %s, counted only with --fail-on-unfixed)", rec.UnfixedCount, rec.MaxUnfixedSeverity)
+	}
+	return out
 }

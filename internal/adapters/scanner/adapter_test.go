@@ -312,7 +312,7 @@ func TestScanner_OSVBatchQueryMock(t *testing.T) {
 		t.Errorf("parseOSVSeverity() = %v, want %v", sev, ports.SeverityCritical)
 	}
 
-	fixed := extractFixedVersion(record, "libssl3")
+	fixed := extractFixedVersion(record, "libssl3", "Debian:12")
 	if fixed != "3.0.11-1~deb12u2" {
 		t.Errorf("extractFixedVersion() = %q, want %q", fixed, "3.0.11-1~deb12u2")
 	}

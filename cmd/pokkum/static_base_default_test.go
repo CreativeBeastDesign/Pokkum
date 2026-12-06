@@ -31,9 +31,16 @@ func TestStaticStrategyDefaultsToLibcFreeBase(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := requestForFlags(t, tc.flags)
-			if req.BaseImage.Ref != core.StaticBaseRef {
-				t.Errorf("base ref = %q, want %q — a static build must not inherit the dynamically-linked default",
-					req.BaseImage.Ref, core.StaticBaseRef)
+			// The preset, not a Ref override: the preset is the pokkum.lock key,
+			// and sharing "chainguard" with --hardened let `pokkum base update`
+			// re-pin a static project's base to glibc-dynamic.
+			if req.BaseImage.Preset != core.BaseImageChainguardStatic {
+				t.Errorf("base preset = %q, want %q — a static build needs its own lock slot",
+					req.BaseImage.Preset, core.BaseImageChainguardStatic)
+			}
+			if ref, _ := req.BaseImage.Preset.DefaultRef(); ref != core.StaticBaseRef && req.BaseImage.Ref != core.StaticBaseRef {
+				t.Errorf("base ref = %q (preset default %q), want %q — a static build must not inherit the dynamically-linked default",
+					req.BaseImage.Ref, ref, core.StaticBaseRef)
 			}
 		})
 	}

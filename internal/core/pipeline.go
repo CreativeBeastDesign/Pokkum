@@ -80,6 +80,11 @@ type Deps struct {
 	// Always required.
 	NativeInspector ports.NativeInspector
 
+	// SharedLibs backs the lean-base selection (see selectLeanBase). Nil
+	// disables it: the build then keeps the distroless/cc default, which is
+	// always safe.
+	SharedLibs ports.SharedLibraryChecker
+
 	// SLSAGenerator produces in-toto SLSA provenance statements.
 	// Required when signing is enabled and the build is not a dry run.
 	SLSAGenerator ports.SLSAGenerator
@@ -94,6 +99,12 @@ type Deps struct {
 
 	// Scanner scans container images and toolchain advisories for CVEs. Optional.
 	Scanner ports.Scanner
+
+	// ScanRecords persists the fixable/unfixed split and scan-reuse key of a
+	// base-image scan in pokkum.lock. Optional: nil disables scan reuse, and
+	// the offline/hermetic cached-audit gate then falls back to the strict
+	// max_severity it has always read.
+	ScanRecords ports.ScanRecordStore
 
 	// SecretGuard performs build-time secret scanning on source files. Optional.
 	SecretGuard ports.SecretGuard
@@ -167,6 +178,21 @@ type BuildOptions struct {
 	// PrintManifest performs the real compile and packaging, emits the computed
 	// OCI manifest and config JSON, and stops before publishing.
 	PrintManifest bool
+
+	// ScanReuse says whether a base-image CVE scan recorded in pokkum.lock
+	// may stand in for a fresh one. See ScanReuseMode; the zero value never
+	// reuses. Core still re-derives the reuse key from the freshly resolved
+	// base and refuses a record that does not match it, is 24 h old or more,
+	// or belongs to a push build — so this is permission, never a promise.
+	// It cannot change the image: the key covers every input that decides
+	// the scan's findings, and a reused record re-applies the same VEX label.
+	ScanReuse ScanReuseMode
+
+	// ConfirmScanReuse is asked, for ScanReuseAsk only, once core has
+	// verified a reusable record exists. It is how the CLI's interactive
+	// prompt reaches core without core ever reading stdin. Nil under
+	// ScanReuseAsk means "no": scan fresh.
+	ConfirmScanReuse func(ScanReuseOffer) bool
 }
 
 func (o BuildOptions) validate() error {
@@ -506,6 +532,7 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 	// takes the whole platform set and returns one image per platform, so this
 	// is deliberately outside the per-platform fan-out — which is also what
 	// makes it reachable from --dry-run.
+	selectLeanBase(ctx, deps, &req, log)
 	lockPath := filepath.Join(req.ProjectDir, ports.PokkumLockfileName)
 	// baseReq is reused verbatim for the deferred VerifyBaseImage calls below
 	// (dry-run's synchronous one and the concurrent one in the errgroup block
@@ -573,29 +600,70 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 	// to pokkum.lock; nil when no scan ran. See the comment at its
 	// assignment for why the write does not happen inside the gate.
 	var recordedScan *ports.ScanResult
+	// recordedScanAt is the wall-clock time recordedScan's scan started; it
+	// becomes the record's scanned_at, which decides future reuse.
+	var recordedScanAt time.Time
+
+	// effectiveFailOn/failGateActive: the --fail-on-cve threshold and whether
+	// it gates at all (unset means warn-only). Resolved once, on Build's
+	// goroutine, because the scan-reuse key and the gate both read them.
+	effectiveFailOn := req.FailOnCVE
+	failGateActive := effectiveFailOn != ""
+	if effectiveFailOn == "" {
+		if envVal := os.Getenv("POKKUM_FAIL_ON_CVE"); envVal != "" {
+			if envVal == "1" || strings.EqualFold(envVal, "true") || strings.EqualFold(envVal, "yes") {
+				effectiveFailOn = ports.SeverityCritical
+				failGateActive = true
+			} else if parsedSev, err := ports.ParseSeverity(envVal); err == nil {
+				effectiveFailOn = parsedSev
+				failGateActive = true
+			}
+		}
+	}
+	if effectiveFailOn == "" {
+		effectiveFailOn = ports.SeverityCritical
+	}
+
+	// The recorded scan for this exact base content (keyed by digest), read
+	// once here on Build's goroutine: the offline/hermetic gate needs its
+	// fixable/unfixed split, and scan reuse needs its key. Nothing writes
+	// pokkum.lock until after the gate is joined, so this read cannot tear.
+	scanOffline := req.BaseImage.Offline || req.Hermetic
+	var lockedScan *ports.ScanRecord
+	var scanReuseKey string
+	var reuseScan *ports.ScanRecord
+	if deps.Scanner != nil {
+		if scanOffline || opts.ScanReuse != ScanReuseNever {
+			lockedScan = loadScanRecord(ctx, log, deps, lockPath, base.Digest.String())
+		}
+		if fp, ok := deps.Scanner.(ports.ScanFingerprinter); ok && deps.ScanRecords != nil {
+			scanReuseKey = ScanReuseKey(ScanReuseKeyInput{
+				BaseDigest:         base.Digest.String(),
+				Platforms:          req.Platforms,
+				AppRuntime:         string(req.AppRuntime),
+				BunVersion:         scanBunVersion(req.BunRuntime),
+				VEXExemptions:      req.VEXExemptions,
+				Now:                time.Now(),
+				FailOnUnfixed:      req.FailOnUnfixed,
+				ScannerFingerprint: fp.ScanFingerprint(),
+			})
+		}
+		if !scanOffline {
+			// Real wall-clock time: it only decides whether a cached answer
+			// is fresh enough, never an image byte (the reused record must
+			// still carry the same VEX label a fresh scan would — see
+			// reusedScanResult).
+			reuseScan = scanReuseCandidate(log, opts, req, lockedScan, scanReuseKey, time.Now())
+		}
+	}
+
 	scanBaseImage := func(ctx context.Context) ([]string, error) {
 		if deps.Scanner == nil {
 			return nil, nil
 		}
 		var appliedVEX []string
-		effectiveFailOn := req.FailOnCVE
-		failGateActive := effectiveFailOn != ""
-		if effectiveFailOn == "" {
-			if envVal := os.Getenv("POKKUM_FAIL_ON_CVE"); envVal != "" {
-				if envVal == "1" || strings.EqualFold(envVal, "true") || strings.EqualFold(envVal, "yes") {
-					effectiveFailOn = ports.SeverityCritical
-					failGateActive = true
-				} else if parsedSev, err := ports.ParseSeverity(envVal); err == nil {
-					effectiveFailOn = parsedSev
-					failGateActive = true
-				}
-			}
-		}
-		if effectiveFailOn == "" {
-			effectiveFailOn = ports.SeverityCritical
-		}
 
-		if req.BaseImage.Offline || req.Hermetic {
+		if scanOffline {
 			// The scanner needs to query a remote vulnerability database, which an
 			// offline/hermetic build cannot do by design. If pokkum.lock already
 			// recorded a previous scan audit, we read it back.
@@ -605,7 +673,24 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 					"vulns", base.VulnerabilitiesCount,
 					"max_severity", base.MaxSeverity)
 
-				if failGateActive {
+				// The fixable/unfixed split is only trusted when it describes
+				// the same audit as the legacy max_severity: a record from a
+				// different scan (a failed second write, a hand edit) falls
+				// back to the strict reading rather than mixing two audits.
+				splitUsable := lockedScan != nil && string(lockedScan.MaxSeverity) == base.MaxSeverity
+				if failGateActive && !req.FailOnUnfixed && splitUsable {
+					if ports.ThresholdExceeded(lockedScan.MaxFixableSeverity, lockedScan.MaxUnfixedSeverity, effectiveFailOn, false) {
+						return nil, fmt.Errorf("cached base image vulnerability audit from %s exceeds threshold %s (max fixable severity: %s, %d vulnerabilities): %w",
+							base.LastScannedAt, effectiveFailOn, lockedScan.MaxFixableSeverity, base.VulnerabilitiesCount, ErrVulnerabilityThresholdExceeded)
+					}
+					if lockedScan.UnfixedCount > 0 {
+						log.Warn("cached base image audit recorded vulnerabilities with no available fix; they are not counted toward --fail-on-cve (pass --fail-on-unfixed to count them)",
+							"unfixed", lockedScan.UnfixedCount, "maxUnfixedSeverity", lockedScan.MaxUnfixedSeverity)
+					}
+				} else if failGateActive {
+					if !req.FailOnUnfixed {
+						log.Info("pokkum.lock's cached audit has no fixable/unfixed split for this base (it predates it); gating strictly on its max severity, unfixed findings included — run one online build to record the split", "max_severity", base.MaxSeverity)
+					}
 					if base.MaxSeverity != "" {
 						recordedSev, err := ports.ParseSeverity(base.MaxSeverity)
 						if err != nil {
@@ -636,58 +721,85 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 				log.Debug("base image vulnerability scan skipped: offline/hermetic build cannot reach the vulnerability database", "offline", req.BaseImage.Offline, "hermetic", req.Hermetic)
 			}
 		} else {
-			scanRes, scanErr := deps.Scanner.Scan(ctx, ports.ScanRequest{
-				Target: base.PinnedRef,
-				FailOn: effectiveFailOn,
-				// Note: req.Normalize() ran at the top of Build, so
-				// AppRuntime is never empty here — the scanner uses it to
-				// key which embedded toolchain advisories can apply to the
-				// image this build ships (a node image contains no Bun).
-				AppRuntime: string(req.AppRuntime),
-				// The base image does not contain the Bun runtime this build
-				// layers onto it, so name it or it is never checked. A
-				// --bun-binary has no version Pokkum can vouch for and is
-				// left unchecked rather than checked as the default.
-				BunVersion:      scanBunVersion(req.BunRuntime),
-				AllowIncomplete: req.AllowIncompleteScan,
-				VEXExemptions:   req.VEXExemptions,
-				// Real wall-clock time, not SOURCE_DATE_EPOCH — see
-				// ports.VEXExemption.Expired's doc comment for why an
-				// exemption's expiry is evaluated against actual current
-				// time. This does not affect any image byte: it only
-				// changes whether the build proceeds, exactly like the
-				// live OSV.dev query this whole branch already depends on.
-				Now: time.Now(),
-			})
+			var scanRes ports.ScanResult
+			var scanErr error
+			vulnCount := 0
+			if reuseScan != nil {
+				// A recorded scan whose key matches this build's freshly
+				// resolved base and inputs, under 24 h old, and permitted by
+				// the caller. Re-gated against the CURRENT threshold by the
+				// same ports.ThresholdExceeded the scanner uses, and handled
+				// below by exactly the code a fresh result is.
+				scanRes, scanErr = reusedScanResult(base.PinnedRef, *reuseScan, effectiveFailOn, req.FailOnUnfixed)
+				vulnCount = reuseScan.VulnerabilityCount
+				age := "unknown"
+				if at, err := time.Parse(time.RFC3339, reuseScan.ScannedAt); err == nil {
+					age = time.Since(at).Round(time.Minute).String()
+				}
+				log.Info("base image vulnerability scan REUSED from pokkum.lock (base image unchanged); pass --rescan to scan fresh",
+					"pinned", base.PinnedRef, "scannedAt", reuseScan.ScannedAt, "age", age, "summary", scanRecordSummary(*reuseScan))
+			} else {
+				scanAt := time.Now()
+				scanRes, scanErr = deps.Scanner.Scan(ctx, ports.ScanRequest{
+					Target:        base.PinnedRef,
+					FailOn:        effectiveFailOn,
+					FailOnUnfixed: req.FailOnUnfixed,
+					// Note: req.Normalize() ran at the top of Build, so
+					// AppRuntime is never empty here — the scanner uses it to
+					// key which embedded toolchain advisories can apply to the
+					// image this build ships (a node image contains no Bun).
+					AppRuntime: string(req.AppRuntime),
+					// The base image does not contain the Bun runtime this build
+					// layers onto it, so name it or it is never checked. A
+					// --bun-binary has no version Pokkum can vouch for and is
+					// left unchecked rather than checked as the default.
+					BunVersion:      scanBunVersion(req.BunRuntime),
+					AllowIncomplete: req.AllowIncompleteScan,
+					VEXExemptions:   req.VEXExemptions,
+					// Real wall-clock time, not SOURCE_DATE_EPOCH — see
+					// ports.VEXExemption.Expired's doc comment for why an
+					// exemption's expiry is evaluated against actual current
+					// time. This does not affect any image byte: it only
+					// changes whether the build proceeds, exactly like the
+					// live OSV.dev query this whole branch already depends on.
+					Now: scanAt,
+				})
+				vulnCount = len(scanRes.Vulnerabilities)
+				// Only a complete scan whose outcome is a verdict (pass, or
+				// over the threshold) may be reused later: an incomplete one
+				// would turn a transient lookup failure into a cached answer.
+				if !scanRes.Incomplete && (scanErr == nil || errors.Is(scanErr, ErrVulnerabilityThresholdExceeded)) {
+					scanRes.InputKey = scanReuseKey
+				}
 
-			// The scan result is HANDED BACK for the caller to record rather
-			// than written here, and that is a correctness requirement, not
-			// tidiness: RecordScanResult is the only WRITE anywhere in this
-			// gate, its target (pokkum.lock) sits inside ProjectDir, and
-			// lockfileutils.SaveLockfile writes with os.WriteFile —
-			// truncate-then-write, not a temp-file rename, so a concurrent
-			// reader can observe a partial file. Both things running
-			// alongside this gate read that tree: the pre-build secret scan
-			// walks it, and RemoteCache.ComputeInputHash hashes it
-			// (ComputeSourceTreeHash walks the whole project directory and
-			// pokkum.lock is in neither IgnoredBuildDirs nor
-			// ignoreutils.DefaultPatterns). A torn read there would mean a
-			// spurious ErrSecretScanIncomplete on one side and a
-			// nondeterministic composite input hash on the other — and that
-			// hash is stamped into the image as pokkum.dev/build-input-hash,
-			// so it is content-addressed bytes, the exact class mem:core
-			// names. The caller writes it on Build's own goroutine, after
-			// joining this gate and still ahead of ComputeInputHash: the
-			// same position it has always occupied relative to both the
-			// cache key and publish.
-			recordedScan = &scanRes
+				// The scan result is HANDED BACK for the caller to record rather
+				// than written here, and that is a correctness requirement, not
+				// tidiness: RecordScanResult is the only WRITE anywhere in this
+				// gate, its target (pokkum.lock) sits inside ProjectDir, and
+				// lockfileutils.SaveLockfile writes with os.WriteFile —
+				// truncate-then-write, not a temp-file rename, so a concurrent
+				// reader can observe a partial file. Both things running
+				// alongside this gate read that tree: the pre-build secret scan
+				// walks it, and RemoteCache.ComputeInputHash hashes it
+				// (ComputeSourceTreeHash walks the whole project directory).
+				// A torn read there would mean a spurious
+				// ErrSecretScanIncomplete on one side and a nondeterministic
+				// composite input hash on the other. The caller writes it on
+				// Build's own goroutine, after joining this gate and still
+				// ahead of ComputeInputHash and of fanOut's SBOM walk.
+				//
+				// A REUSED scan is never re-recorded: re-stamping its time
+				// would let one scan be reused forever.
+				recordedScan = &scanRes
+				recordedScanAt = scanAt
+			}
 
 			if scanErr != nil {
 				if errors.Is(scanErr, ErrVulnerabilityThresholdExceeded) {
 					if failGateActive {
 						return nil, fmt.Errorf("base image vulnerability scan failed: %w", scanErr)
 					}
-					log.Warn("base image contains vulnerabilities exceeding threshold", "pinned", base.PinnedRef, "vulns", len(scanRes.Vulnerabilities), "maxSeverity", scanRes.MaxSeverityFound)
+					log.Warn("base image contains vulnerabilities exceeding threshold", "pinned", base.PinnedRef, "vulns", vulnCount, "maxSeverity", scanRes.MaxSeverityFound)
 				} else if errors.Is(scanErr, ErrScanIncomplete) {
 					if failGateActive && !req.AllowIncompleteScan {
 						return nil, fmt.Errorf("base image vulnerability scan incomplete: %w", scanErr)
@@ -696,8 +808,12 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 				} else {
 					log.Debug("base image vulnerability scan warning", "err", scanErr)
 				}
-			} else if len(scanRes.Vulnerabilities) > 0 {
-				log.Info("base image vulnerability scan passed", "pinned", base.PinnedRef, "vulns", len(scanRes.Vulnerabilities), "maxSeverity", scanRes.MaxSeverityFound)
+			} else if vulnCount > 0 {
+				log.Info("base image vulnerability scan passed", "pinned", base.PinnedRef, "vulns", vulnCount, "maxSeverity", scanRes.MaxSeverityFound, "maxFixableSeverity", scanRes.MaxFixableSeverity)
+			}
+			if scanRes.UnfixedCount > 0 && !req.FailOnUnfixed {
+				log.Warn("base image has vulnerabilities with no available fix; they are reported but not counted toward --fail-on-cve (pass --fail-on-unfixed to count them)",
+					"pinned", base.PinnedRef, "unfixed", scanRes.UnfixedCount, "maxUnfixedSeverity", scanRes.MaxUnfixedSeverity)
 			}
 
 			if len(scanRes.ExemptedVulnerabilities) > 0 {
@@ -735,8 +851,8 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 		timer.begin("dry run")
 		// Both scans run SYNCHRONOUSLY here, in the order they always ran,
 		// and before anything else a dry run does. A dry run has no
-		// remote-cache lookup to overlap them with — the concurrency below
-		// exists purely to hide their latency behind that lookup — and a dry
+		// remote-cache lookup or build to overlap them with — the concurrency
+		// below exists purely to hide their latency behind those — and a dry
 		// run's whole contract is "report the plan, and fail on anything
 		// that would have failed the real build", so the CVE gate and the
 		// secret gate must both still fire here.
@@ -862,7 +978,9 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 	// Stage 4.45: the two source/base gates, run concurrently with each
 	// other — and, when this build has no pokkum.lock scan result to write,
 	// the secret scan additionally overlaps the remote-cache lookup below.
-	// (The write is what forces the earlier join; see its own comment.)
+	// (The write is what forces the earlier join; see its own comment.) For
+	// a non-push build the CVE scan further overlaps the whole SvelteKit
+	// build; see overlapScan for why that is sound only there.
 	//
 	// Sequentially these cost a base-layer pull plus an OSV query (2-8s) and
 	// then a full source-tree walk (1-3s), one after the other, in front of
@@ -881,13 +999,39 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 	// --fail-on-cve build that fails today silently promotes release tags
 	// tomorrow on a hit. The secret scan reads the working tree, which the
 	// cache key hashes but does not vet, so the same argument applies.
-	cveGroup, cveCtx := errgroup.WithContext(ctx)
+	// buildCtx is what every stage after the gates runs under. For a
+	// non-push build the CVE scan overlaps those stages (see overlapScan
+	// below), and a gate failure then cancels buildCtx with the gate's own
+	// error as its cause, tearing down the in-flight build.
+	buildCtx, cancelBuild := context.WithCancelCause(ctx)
+	defer cancelBuild(nil)
+
+	// cveParent lets Build abandon an in-flight scan (a genuine build error
+	// while it runs) without waiting out an 11 s OSV round trip.
+	cveParent, cancelCVE := context.WithCancel(ctx)
+	cveGroup, cveCtx := errgroup.WithContext(cveParent)
 	var appliedVEXExemptions []string
 	cveGroup.Go(func() error {
 		ids, err := scanBaseImage(cveCtx)
 		appliedVEXExemptions = ids
+		if err != nil {
+			cancelBuild(err)
+		}
 		return err
 	})
+	var cveOnce sync.Once
+	var cveErr error
+	joinCVE := func() error {
+		cveOnce.Do(func() { cveErr = cveGroup.Wait() })
+		return cveErr
+	}
+	// Registered at dispatch so every return path drains the scan goroutine
+	// (checklist row 2), and cancels it first so a failed build never waits
+	// on the network.
+	defer func() {
+		cancelCVE()
+		_ = joinCVE()
+	}()
 
 	secretGroup, secretCtx := errgroup.WithContext(ctx)
 	secretGroup.Go(func() error { return preBuildSecretScan(secretCtx) })
@@ -908,59 +1052,91 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 	// than a guard on the paths that happen to exist right now.
 	defer func() { _ = joinSecretScan() }()
 
-	// The CVE gate is joined HERE, ahead of the cache lookup, and
-	// deliberately NOT carried past it, for two independent reasons — either
-	// one alone would be sufficient:
+	// applyCVEGate joins the CVE gate and applies what it produced, on
+	// Build's own goroutine: the applied VEX exemptions (read by
+	// ComputeInputHash via Runtime, and stamped into the image as
+	// dev.pokkum.vex-exemptions by the packager) and the pokkum.lock record.
+	// Never reached on a dry run: that path returns above without calling
+	// the recorder.
+	applyCVEGate := func() error {
+		if err := joinCVE(); err != nil {
+			return err
+		}
+		if len(appliedVEXExemptions) > 0 {
+			req.Runtime.VEXExemptions = appliedVEXExemptions
+		}
+		// req.BaseImage.Ref is passed alongside the preset because a custom
+		// base's lockfile entry is keyed per reference, not per preset — the
+		// same raw Ref handed to Resolve above.
+		if recordedScan != nil && deps.BaseImages != nil {
+			// The secret scan is joined FIRST, inside this branch, because this
+			// is a non-atomic write (os.WriteFile) to a file inside ProjectDir
+			// and the secret scan is concurrently walking that same tree. A
+			// truncated pokkum.lock read mid-write yields either a spurious
+			// ErrSecretScanIncomplete or a nondeterministic scan input — a
+			// security gate reading a file as it is being rewritten.
+			//
+			// Scoping the join to the branch that actually writes is deliberate:
+			// when no scan recorded anything (no Scanner wired, an
+			// offline/hermetic build reading a cached audit, a reused scan, no
+			// lockfile entry for this base) there is no writer at all, and the
+			// secret scan keeps its full overlap with the cache lookup below.
+			if err := joinSecretScan(); err != nil {
+				return err
+			}
+			_ = deps.BaseImages.RecordScanResult(ctx, lockPath, req.BaseImage.Preset, req.BaseImage.Ref, *recordedScan)
+			if deps.ScanRecords != nil {
+				rec := recordedScan.Record()
+				rec.ScannedAt = recordedScanAt.UTC().Format(time.RFC3339)
+				if err := deps.ScanRecords.SaveScanRecord(ctx, lockPath, base.Digest.String(), *rec); err != nil {
+					log.Warn("could not record the base image scan's fixable/unfixed split in pokkum.lock; the next offline build gates strictly and the scan cannot be reused", "err", err)
+				}
+			}
+		}
+		return nil
+	}
+
+	// overlapScan: where the CVE gate is joined.
 	//
-	//  1. It produces the pokkum.lock write (below), and that write must not
-	//     race the source-tree read that ComputeInputHash turns into the
-	//     cache key and into the image's pokkum.dev/build-input-hash
-	//     annotation. See the comment at recordedScan's assignment.
+	// A --push build joins it HERE, ahead of the cache lookup, for two
+	// independent reasons — either one alone would be sufficient:
+	//
+	//  1. It produces the pokkum.lock write, and that write must not race the
+	//     source-tree read that ComputeInputHash turns into the cache key and
+	//     into the image's pokkum.dev/build-input-hash annotation. See the
+	//     comment at recordedScan's assignment.
 	//  2. An APPLIED VEX exemption lands in req.Runtime.VEXExemptions, which
-	//     ComputeInputHash hashes (via Runtime) and the packager stamps into
-	//     the image as dev.pokkum.vex-exemptions. Hashing before it is
-	//     applied would let a build that exempts a CVE reuse — and promote
-	//     its release tags onto — a cache entry produced by a build that did
-	//     not, whose image label disagrees.
+	//     ComputeInputHash hashes (via Runtime). Hashing before it is applied
+	//     would let a build that exempts a CVE reuse — and promote its
+	//     release tags onto — a cache entry produced by a build that did not.
 	//
-	// So the CVE scan overlaps the secret scan, and nothing else. That is
-	// the whole overlap available without weakening a gate or introducing a
-	// nondeterminism source into content-addressed bytes.
-	if err := cveGroup.Wait(); err != nil {
-		return BuildResult{}, err
-	}
-	if len(appliedVEXExemptions) > 0 {
-		req.Runtime.VEXExemptions = appliedVEXExemptions
-	}
-	// Record the scan result in pokkum.lock if lockfile tracking is
-	// available. On Build's own goroutine, and still before
-	// ComputeInputHash — unchanged in position relative to the cache key and
-	// to publish, only in which goroutine performs it. Never reached on a
-	// dry run: that path returns above without calling the recorder.
+	// And a push must fail on the gate BEFORE the expensive build, not after.
 	//
-	// req.BaseImage.Ref is passed alongside the preset because a custom
-	// base's lockfile entry is keyed per reference, not per preset — the
-	// same raw Ref handed to Resolve above.
-	if recordedScan != nil && deps.BaseImages != nil {
-		// The secret scan is joined FIRST, inside this branch, because this
-		// is a non-atomic write (os.WriteFile) to a file inside ProjectDir
-		// and the secret scan is concurrently walking that same tree. A
-		// truncated pokkum.lock read mid-write yields either a spurious
-		// ErrSecretScanIncomplete or a nondeterministic scan input — a
-		// security gate reading a file as it is being rewritten.
-		//
-		// Scoping the join to the branch that actually writes is deliberate:
-		// when no scan recorded anything (no Scanner wired, an
-		// offline/hermetic build reading a cached audit, no lockfile entry
-		// for this base) there is no writer at all, and the secret scan
-		// keeps its full overlap with the cache lookup below. The cost of
-		// the safe ordering is therefore paid only by builds that actually
-		// write, and never by the sub-100ms cache-hit path in the
-		// no-scanner case.
-		if err := joinSecretScan(); err != nil {
+	// Any other output mode has no remote-cache lookup at all (allowCache
+	// requires OutputPush), so neither reason binds before Prepare. There
+	// the scan overlaps the SvelteKit build, the base signature check, Bun
+	// resolution and the post-build secret scan, and is joined just before
+	// the fan-out — the last point it can be: the fan-out's packager stamps
+	// the VEX label, and its SBOM generator walks ProjectDir, which must not
+	// overlap the pokkum.lock write. Nothing between dispatch and that join
+	// writes pokkum.lock or reads req.Runtime. A gate failure cancels
+	// buildCtx, which every one of those overlapped stages runs under.
+	overlapScan := req.Output.Mode != OutputPush
+	if !overlapScan {
+		if err := applyCVEGate(); err != nil {
 			return BuildResult{}, err
 		}
-		_ = deps.BaseImages.RecordScanResult(ctx, lockPath, req.BaseImage.Preset, req.BaseImage.Ref, *recordedScan)
+	}
+	// gateFirst reports the CVE gate's own error in place of the
+	// cancellation it caused in an overlapped stage, so a gate failure reads
+	// the same whether it landed before or during the build.
+	gateFirst := func(err error) error {
+		if overlapScan && ctx.Err() == nil && context.Cause(buildCtx) != nil {
+			if gerr := joinCVE(); gerr != nil {
+				return gerr
+			}
+		}
+		return err
 	}
 
 	// Stage 4.5: Composite Remote OCI Input Caching check.
@@ -1013,6 +1189,8 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 			NoPrune:                   req.Compile.NoPrune,
 			KeepVendor:                slices.Clone(req.Compile.KeepVendor),
 			NoPrecompress:             req.Compile.NoPrecompress,
+			PrecompressZstd:           req.Compile.PrecompressZstd,
+			NoPruneUnreachable:        req.Compile.NoPruneUnreachable,
 			NoStrip:                   req.Compile.NoStrip,
 			NoInject:                  req.Compile.NoInject,
 			NoMinify:                  req.Compile.NoMinify,
@@ -1197,7 +1375,9 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 	// below, this is first-error-wins via errgroup, not errors.Join — if
 	// Prepare and VerifyBaseImage fail at genuinely overlapping times, only
 	// one error surfaces and which one is not deterministic.
-	g, gctx := errgroup.WithContext(ctx)
+	// buildCtx, not ctx: for a non-push build the CVE scan is still in
+	// flight, and a gate failure must cancel this build (see overlapScan).
+	g, gctx := errgroup.WithContext(buildCtx)
 
 	var prep ports.PrepareResult
 	g.Go(func() error {
@@ -1295,10 +1475,21 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 	}
 
 	if err := g.Wait(); err != nil {
-		return BuildResult{}, err
+		return BuildResult{}, gateFirst(err)
 	}
 	log.Info("sveltekit build complete", "entrypoint", prep.EntrypointPath)
 	log.Info("native inspector ok")
+	if needsLeanVerification(req) {
+		// The whole output tree, not only vendor/ and native/: a bundler can
+		// copy a .node into server/ as well, and that ships too.
+		roots := []string{prep.OutputDir, prep.NodeModulesDir}
+		for _, br := range bunRuntimes {
+			roots = append(roots, br.BinaryPath)
+		}
+		if err := verifyLeanBase(buildCtx, deps, req, roots); err != nil {
+			return BuildResult{}, gateFirst(err)
+		}
+	}
 	if !req.BaseImage.NoVerifyBase {
 		log.Info("base image signature verified", "ref", baseInfo.Ref, "pinned", baseInfo.PinnedRef)
 	}
@@ -1357,16 +1548,27 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 	// unscanned third-party registry content defeats the point of this
 	// gate exactly as much as skipping the local build output would.
 	timer.begin("post-build secret scan")
-	if err := checkCtx(ctx, "post-build secret scan"); err != nil {
-		return BuildResult{}, err
+	if err := checkCtx(buildCtx, "post-build secret scan"); err != nil {
+		return BuildResult{}, gateFirst(err)
 	}
 	for _, dir := range postBuildScanDirs(req.Compile.Strategy, prep.OutputDir, prep.EntrypointPath) {
-		if err := runSecretScan(ctx, deps, log, "post-build output", dir, req.AllowSecretPatterns, req.Compile.Sourcemap, req.ShowSecretValues); err != nil {
-			return BuildResult{}, err
+		if err := runSecretScan(buildCtx, deps, log, "post-build output", dir, req.AllowSecretPatterns, req.Compile.Sourcemap, req.ShowSecretValues); err != nil {
+			return BuildResult{}, gateFirst(err)
 		}
 	}
-	if err := runSecretScan(ctx, deps, log, "post-build asset-overlay", assetOverlayDir, req.AllowSecretPatterns, req.Compile.Sourcemap, req.ShowSecretValues); err != nil {
-		return BuildResult{}, err
+	if err := runSecretScan(buildCtx, deps, log, "post-build asset-overlay", assetOverlayDir, req.AllowSecretPatterns, req.Compile.Sourcemap, req.ShowSecretValues); err != nil {
+		return BuildResult{}, gateFirst(err)
+	}
+
+	// The overlapped CVE gate's join point (non-push builds; a push joined
+	// it before the cache lookup). Before the fan-out by necessity: the
+	// packager stamps the applied VEX exemptions into the image, and the
+	// SBOM generator walks ProjectDir, which must not overlap the
+	// pokkum.lock write applyCVEGate performs. See overlapScan.
+	if overlapScan {
+		if err := applyCVEGate(); err != nil {
+			return BuildResult{}, err
+		}
 	}
 
 	timer.begin("compile")
@@ -1409,10 +1611,64 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 		}
 	}
 
+	// The project SBOM scan, dispatched here and joined only after publish:
+	// it depends on nothing the fan-out, index assembly or publish produce
+	// (it reads ProjectDir, which Prepare finished writing and the
+	// pokkum.lock write above has already landed in, plus the resolved base
+	// images), so it overlaps all three instead of holding up publish until
+	// it finishes.
+	//
+	// Its failure semantics are unchanged: an SBOM failure fails the build
+	// with the same error. pipeCtx is cancelled with that error as its cause,
+	// so an in-flight fan-out or publish is torn down exactly as the shared
+	// errgroup used to tear down the compiles, and sbomFirst reports the SBOM
+	// error in place of the cancellation it caused. The only new outcome is
+	// an SBOM that fails AFTER publish has already completed: the build still
+	// fails with the SBOM error, and a Warn names what was published.
+	pipeCtx, cancelPipe := context.WithCancelCause(ctx)
+	defer cancelPipe(nil)
+	sbomRunCtx, cancelSBOMRun := context.WithCancel(ctx)
+	sbomDone := make(chan struct{})
+	var sbomDoc *ports.SBOMDocument
+	var sbomErr error
+	if req.SBOM.Format.Enabled() {
+		go func() {
+			defer close(sbomDone)
+			d, err := generateSBOM(sbomRunCtx, deps, req, base, bunToolchain)
+			if err != nil {
+				sbomErr = err
+				cancelPipe(err)
+				return
+			}
+			sbomDoc = d
+		}()
+	} else {
+		close(sbomDone)
+		log.Info("sbom generation disabled")
+	}
+	// Drained on every return path; cancelled first so a build that failed
+	// for another reason never waits for a scan nobody will read.
+	defer func() {
+		cancelSBOMRun()
+		<-sbomDone
+	}()
+	joinSBOM := func() (*ports.SBOMDocument, error) {
+		<-sbomDone
+		return sbomDoc, sbomErr
+	}
+	sbomFirst := func(err error) error {
+		if ctx.Err() == nil && context.Cause(pipeCtx) != nil {
+			if _, serr := joinSBOM(); serr != nil {
+				return serr
+			}
+		}
+		return err
+	}
+
 	// Stage 6: the parallel section.
-	built, doc, err := fanOut(ctx, deps, req, base, prep, workDir, imageLabels(req, baseInfo, toolchain, bunToolchain), bunToolchain, bunRuntimes, predecessorDigest, assetOverlayDigests, assetOverlayDir)
+	built, err := fanOut(pipeCtx, deps, req, base, prep, workDir, imageLabels(req, baseInfo, toolchain, bunToolchain), bunRuntimes, predecessorDigest, assetOverlayDigests, assetOverlayDir)
 	if err != nil {
-		return BuildResult{}, err
+		return BuildResult{}, sbomFirst(err)
 	}
 
 	artifacts := make([]Artifact, len(built))
@@ -1428,19 +1684,24 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 		Toolchain:       toolchain,
 		SourceDateEpoch: req.SourceDateEpoch,
 	}
-	if doc != nil {
-		result.SBOM = &SBOMResult{
-			Format:       doc.Format,
-			AttachMode:   req.SBOM.AttachMode,
-			SHA256:       doc.SHA256,
-			PackageCount: doc.PackageCount,
-			Size:         int64(len(doc.Content)),
+	// setSBOMResult records the joined SBOM on result; nil doc leaves it nil.
+	var doc *ports.SBOMDocument
+	setSBOMResult := func(d *ports.SBOMDocument) {
+		doc = d
+		if d != nil {
+			result.SBOM = &SBOMResult{
+				Format:       d.Format,
+				AttachMode:   req.SBOM.AttachMode,
+				SHA256:       d.SHA256,
+				PackageCount: d.PackageCount,
+				Size:         int64(len(d.Content)),
+			}
 		}
 	}
 
 	timer.begin("index assembly")
-	if err := checkCtx(ctx, "index assembly"); err != nil {
-		return BuildResult{}, err
+	if err := checkCtx(pipeCtx, "index assembly"); err != nil {
+		return BuildResult{}, sbomFirst(err)
 	}
 
 	// Stage 7: an index only when there is more than one platform to tie
@@ -1472,13 +1733,13 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 				indexAnnotations[ports.AnnotationAssetOverlaySources] = strings.Join(sources, ",")
 			}
 		}
-		idx, err := deps.Packager.Index(ctx, ports.IndexRequest{
+		idx, err := deps.Packager.Index(pipeCtx, ports.IndexRequest{
 			Images:      images,
 			Annotations: indexAnnotations,
 			CreatedAt:   req.SourceDateEpoch,
 		})
 		if err != nil {
-			return BuildResult{}, err
+			return BuildResult{}, sbomFirst(err)
 		}
 		payload = ports.Payload{Image: nil, Index: idx}
 		log.Info("image index assembled", "platforms", PlatformList(req.Platforms))
@@ -1486,6 +1747,13 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 
 	// Stage 8: --print-manifest stops here, before anything is published.
 	if opts.PrintManifest {
+		// The SBOM is joined first: a build whose SBOM fails has always
+		// failed before printing anything.
+		d, err := joinSBOM()
+		if err != nil {
+			return BuildResult{}, err
+		}
+		setSBOMResult(d)
 		if err := writeManifests(deps.stdout(), req, payload, built); err != nil {
 			return result, err
 		}
@@ -1507,17 +1775,29 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 	}
 
 	timer.begin("publish")
-	if err := checkCtx(ctx, "publish"); err != nil {
-		return BuildResult{}, err
+	if err := checkCtx(pipeCtx, "publish"); err != nil {
+		return BuildResult{}, sbomFirst(err)
 	}
 
-	// Stage 9: publish.
-	pub, err := publish(ctx, deps, req, payload, multi)
+	// Stage 9: publish, overlapping the still-running SBOM scan. A publish
+	// failure returns the publish error; only a publish that failed because
+	// the SBOM's failure cancelled it reports the SBOM error instead.
+	pub, err := publish(pipeCtx, deps, req, payload, multi)
 	if err != nil {
-		return BuildResult{}, err
+		return BuildResult{}, sbomFirst(err)
 	}
 	result.Image = NewImageResult(req.Output.Mode, pub, publishedPlatforms(req, multi), multi && req.Output.Mode != OutputLocal)
 	log.Info("published", "mode", req.Output.Mode, "ref", pub.Ref, "digest", pub.Digest.String(), "tags", strings.Join(pub.Tags, ","))
+
+	timer.begin("sbom join")
+	{
+		d, err := joinSBOM()
+		if err != nil {
+			log.Warn("sbom generation failed after the image was published; failing the build", "ref", pub.Ref, "digest", pub.Digest.String(), "err", err)
+			return BuildResult{}, err
+		}
+		setSBOMResult(d)
+	}
 
 	timer.begin("sbom attachment")
 
@@ -1544,6 +1824,11 @@ func Build(ctx context.Context, deps Deps, req BuildRequest, opts BuildOptions) 
 	} else if doc != nil {
 		log.Info("sbom generated but not attached", "mode", req.Output.Mode, "noAttach", req.SBOM.NoAttach)
 	}
+
+	// Stage 10.2: the server source maps the image left out (layered,
+	// without --sourcemap): kept locally and, for a push, attached to the
+	// pushed digest as an OCI referrer. Never fails the build.
+	keepServerSourceMaps(ctx, deps, req, prep.OutputDir, pub, log)
 
 	timer.begin("signing")
 
@@ -2023,35 +2308,23 @@ type platformBuild struct {
 	image    v1.Image
 }
 
-// fanOut runs the per-platform compile/supervisor/package chain concurrently,
-// alongside the single project SBOM scan.
+// fanOut runs the per-platform compile/supervisor/package chain concurrently.
+// The project SBOM scan used to run in this group too; it now runs in Build,
+// overlapping this fan-out AND publish (see generateSBOM's dispatch site),
+// with its failure cancelling ctx so a doomed fan-out still stops early.
 //
 // Concurrency shape:
 //
 //   - Each platform is one task. req.Concurrency caps how many run at once,
-//     enforced by an explicit slot channel rather than errgroup.SetLimit,
-//     because the SBOM scan is per-build and must not consume a platform slot.
-//   - The SBOM scan runs in the same group so that a scan failure cancels the
-//     compiles instead of letting two 90 MB builds run to completion for
-//     output that is already doomed. It is safe to run alongside them: it
-//     reads ProjectDir, which Prepare has already finished writing to, and the
-//     compilers write only into workDir.
+//     enforced by an explicit slot channel rather than errgroup.SetLimit.
 //   - errgroup.WithContext gives the cancel-the-others behaviour: the first
 //     error cancels gctx, every other in-flight port call sees a done context
 //     and returns, and Wait reports the first error.
 //
-// bunToolchain and bunRuntimes are both pre-resolved by the caller (Build)
-// inside its Stage 5 errgroup, not by this function. bunToolchain is the
-// single embedded-runtime artifact the SBOM and SLSA statement name (the
-// first platform's); bunRuntimes holds one entry per req.Platforms position,
-// consumed by the layered branch below. The SBOM scan needs bunToolchain
-// immediately, with no dependency on any platform's packaging completing,
-// and resolving live in here would couple two things (SBOM generation and
-// Bun resolution) that this function's own doc comment above says are
-// deliberately independent — and would put a cold-cache download on the
-// fan-out's critical path. Zero values (StrategyExe/static, --runtime=node,
-// or deps.BunRuntime == nil) are fine — Generate treats an empty BunVersion
-// as "no Bun component" rather than an error.
+// bunRuntimes is pre-resolved by the caller (Build) inside its Stage 5
+// errgroup, not by this function: one entry per req.Platforms position,
+// consumed by the layered branch below, so no cold-cache download sits on the
+// fan-out's critical path.
 func fanOut(
 	ctx context.Context,
 	deps Deps,
@@ -2060,15 +2333,13 @@ func fanOut(
 	prep ports.PrepareResult,
 	workDir string,
 	labels map[string]string,
-	bunToolchain ports.BunResolverResult,
 	bunRuntimes []ports.BunResolverResult,
 	predecessorDigest string,
 	assetOverlayDigests []string,
 	assetOverlayDir string,
-) ([]platformBuild, *ports.SBOMDocument, error) {
+) ([]platformBuild, error) {
 	log := deps.logger()
 	built := make([]platformBuild, len(req.Platforms))
-	var doc *ports.SBOMDocument
 
 	limit := req.Concurrency
 	if limit <= 0 {
@@ -2201,6 +2472,9 @@ func fanOut(
 				Sourcemap:     req.Compile.Sourcemap,
 				NoPrecompress: req.Compile.NoPrecompress,
 				NoStrip:       req.Compile.NoStrip,
+				// Image-shaping knobs; part of the remote-cache input hash.
+				PrecompressZstd:    req.Compile.PrecompressZstd,
+				NoPruneUnreachable: req.Compile.NoPruneUnreachable,
 				// Lineage annotations apply uniformly across strategies —
 				// only the overlay LAYER itself (AssetOverlayDir, set below,
 				// StrategyLayered only for now) needs per-strategy care.
@@ -2299,41 +2573,45 @@ func fanOut(
 		})
 	}
 
-	if req.SBOM.Format.Enabled() {
-		g.Go(func() error {
-			log.Info("scanning project for sbom", "format", req.SBOM.Format)
-			d, err := deps.SBOM.Generate(gctx, ports.SBOMRequest{
-				ProjectDir: req.ProjectDir,
-				// The resolved base images, so the document catalogues the OS
-				// packages the image actually ships rather than describing the
-				// npm tree alone.
-				BaseImages: baseImagesFor(base),
-				Format:     req.SBOM.Format,
-				Name:       req.Repo,
-				CreatedAt:  req.SourceDateEpoch,
-				BunVersion: bunToolchain.Version,
-				BunSHA256:  bunToolchain.SHA256,
-			})
-			if err != nil {
-				return err
-			}
-			if d == nil {
-				return fmt.Errorf("core: sbom generator returned no document: %w", ErrSBOMFailed)
-			}
-			if d.PackageCount == 0 {
-				log.Warn("sbom catalogued no packages", "projectDir", req.ProjectDir)
-			}
-			doc = d
-			return nil
-		})
-	} else {
-		log.Info("sbom generation disabled")
-	}
-
 	if err := g.Wait(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return built, doc, nil
+	return built, nil
+}
+
+// generateSBOM produces the single project SBOM. Build runs it concurrently
+// with the fan-out, index assembly and publish; see the dispatch site.
+//
+// bunToolchain is the single embedded-runtime artifact the SBOM names (the
+// first platform's), pre-resolved by Build inside its Stage 5 errgroup. Zero
+// values (StrategyExe/static, --runtime=node, or deps.BunRuntime == nil) are
+// fine — Generate treats an empty BunVersion as "no Bun component" rather
+// than an error.
+func generateSBOM(ctx context.Context, deps Deps, req BuildRequest, base *ports.BaseImage, bunToolchain ports.BunResolverResult) (*ports.SBOMDocument, error) {
+	log := deps.logger()
+	log.Info("scanning project for sbom", "format", req.SBOM.Format)
+	d, err := deps.SBOM.Generate(ctx, ports.SBOMRequest{
+		ProjectDir: req.ProjectDir,
+		// The resolved base images, so the document catalogues the OS
+		// packages the image actually ships rather than describing the
+		// npm tree alone.
+		BaseImages: baseImagesFor(base),
+		Format:     req.SBOM.Format,
+		Name:       req.Repo,
+		CreatedAt:  req.SourceDateEpoch,
+		BunVersion: bunToolchain.Version,
+		BunSHA256:  bunToolchain.SHA256,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if d == nil {
+		return nil, fmt.Errorf("core: sbom generator returned no document: %w", ErrSBOMFailed)
+	}
+	if d.PackageCount == 0 {
+		log.Warn("sbom catalogued no packages", "projectDir", req.ProjectDir)
+	}
+	return d, nil
 }
 
 // publish hands the payload to whichever destination the output mode selected.

@@ -56,6 +56,7 @@ package staticserver
 import (
 	"bytes"
 	"context"
+	"debug/buildinfo"
 	"errors"
 	"os"
 	"os/exec"
@@ -116,6 +117,12 @@ var pid1Arches = []string{"amd64", "arm64"}
 // binaries, it rebuilds fresh from source and diffs the result against what
 // go:embed will actually pack into the pokkum CLI, byte-for-byte
 // (decompressed).
+// pid1BuildTags must match the -tags the Makefile's supervisor/static-server
+// targets pass. nethttpomithttp2 removes net/http's bundled HTTP/2 stack: both
+// PID-1 binaries serve plain HTTP/1.1 only (no TLS, no h2c, no Protocols or
+// TLSNextProto anywhere under supervisor/), so that code can never run.
+const pid1BuildTags = "nethttpomithttp2"
+
 func TestEmbeddedPID1Binaries_MatchSource(t *testing.T) {
 	root := pid1ModuleRoot(t)
 
@@ -141,6 +148,27 @@ func TestEmbeddedPID1Binaries_MatchSource(t *testing.T) {
 				}
 				if len(embedded) == 0 {
 					t.Fatalf("embedded blob %s decoded to zero bytes", blobPath)
+				}
+
+				// Build info survives -s -w, so the blob itself says how it was
+				// built. Checked independently of the byte comparison below: if
+				// both the Makefile and pid1BuildFresh lost the tag together,
+				// the bytes would still agree.
+				bi, err := buildinfo.Read(bytes.NewReader(embedded))
+				if err != nil {
+					t.Fatalf("reading build info from embedded %s: %v", blobPath, err)
+				}
+				var tags string
+				for _, setting := range bi.Settings {
+					if setting.Key == "-tags" {
+						tags = setting.Value
+					}
+				}
+				if !strings.Contains(tags, pid1BuildTags) {
+					t.Errorf("embedded %s for linux/%s was built with -tags=%q, want %q: "+
+						"the PID-1 binaries never speak HTTP/2 (no TLS, no h2c), and the tag "+
+						"drops ~0.4-0.6 MB of unreachable net/http code from every image",
+						target.name, arch, tags, pid1BuildTags)
 				}
 
 				fresh := pid1BuildFresh(t, root, target.sourcePkg, arch)
@@ -192,7 +220,7 @@ func pid1BuildFresh(t *testing.T, root, sourcePkg, arch string) []byte {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-buildvcs=false", "-ldflags", "-s -w", "-o", outPath, sourcePkg)
+	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-buildvcs=false", "-tags", pid1BuildTags, "-ldflags", "-s -w", "-o", outPath, sourcePkg)
 	cmd.Dir = root
 	cmd.Env = pid1BuildEnv("linux", arch)
 

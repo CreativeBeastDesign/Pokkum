@@ -36,7 +36,7 @@ var (
 var (
 	// fakeImmutableChunkJS simulates a content-hashed SvelteKit client chunk,
 	// e.g. the kind emitted under client/immutable/chunks/*.js.
-	fakeImmutableChunkJS = bytes.Repeat([]byte("console.log('pokkum immutable chunk asset');\n"), 20)
+	fakeImmutableChunkJS = bytes.Repeat([]byte("console.log('pokkum immutable chunk asset');\n"), 80) // > 1 KB saved: precompressutils skips smaller savings
 
 	// fakeFaviconSVG simulates a plain, non-hashed static asset served
 	// straight from the client root.
@@ -44,7 +44,7 @@ var (
 
 	// fakeSPAFallbackHTML simulates the SPA fallback shell @sveltejs/
 	// adapter-static emits (e.g. client/200.html). It is large and repetitive
-	// so precompressutils genuinely produces .gz/.br/.zst sidecars for it.
+	// so precompressutils genuinely produces .gz/.br sidecars for it.
 	fakeSPAFallbackHTML = bytes.Repeat([]byte("<!doctype html><html><body><div id=\"app\">SPA shell</div></body></html>\n"), 20)
 
 	// fakePrerenderedAboutHTML simulates a second prerendered route, mirroring
@@ -480,11 +480,9 @@ func TestFixtureDrivenE2E_Static(t *testing.T) {
 		"app/client/immutable/chunks/app-a1b2c3d4.js",
 		"app/client/immutable/chunks/app-a1b2c3d4.js.gz",
 		"app/client/immutable/chunks/app-a1b2c3d4.js.br",
-		"app/client/immutable/chunks/app-a1b2c3d4.js.zst",
 		"app/client/favicon.svg",
 		"app/client/favicon.svg.gz",
 		"app/client/favicon.svg.br",
-		"app/client/favicon.svg.zst",
 	}
 	for _, want := range wantClientFiles {
 		assertMemberContains(t, clientMembers, want)
@@ -503,11 +501,9 @@ func TestFixtureDrivenE2E_Static(t *testing.T) {
 		"app/prerendered/index.html",
 		"app/prerendered/index.html.gz",
 		"app/prerendered/index.html.br",
-		"app/prerendered/index.html.zst",
 		"app/prerendered/about.html",
 		"app/prerendered/about.html.gz",
 		"app/prerendered/about.html.br",
-		"app/prerendered/about.html.zst",
 	}
 	for _, want := range wantPrerenderedFiles {
 		assertMemberContains(t, prerenderedMembers, want)
@@ -568,7 +564,7 @@ func envContains(env []string, key, val string) bool {
 // TestFixtureDrivenE2E_Static: it drives the same full core.Build static
 // pipeline, but the fixture compiles a project that configures an
 // adapter-static SPA fallback (client/200.html), and it asserts that the SPA
-// shell is staged into the client layer (with real .gz/.br/.zst sidecars) and
+// shell is staged into the client layer (with real .gz/.br sidecars) and
 // surfaced to pokkum-static via the POKKUM_STATIC_FALLBACK image env — never
 // silently dropped.
 func TestFixtureDrivenE2E_Static_SPAFallback(t *testing.T) {
@@ -659,7 +655,6 @@ func TestFixtureDrivenE2E_Static_SPAFallback(t *testing.T) {
 		"app/client/200.html",
 		"app/client/200.html.gz",
 		"app/client/200.html.br",
-		"app/client/200.html.zst",
 	} {
 		assertMemberContains(t, clientMembers, want)
 	}

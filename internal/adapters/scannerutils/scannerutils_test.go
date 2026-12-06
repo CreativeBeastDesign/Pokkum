@@ -621,3 +621,27 @@ func TestMapDistroEcosystem(t *testing.T) {
 		}
 	}
 }
+
+// TestCatalogPackage_OSVQuery guards the 2026-12-05 scanner miss: OSV keys
+// Debian and Alpine advisories by source package, so a binary built from one
+// ("libssl3" from "openssl") must be queried under the source's name and, on a
+// binNMU, the source's own version.
+func TestCatalogPackage_OSVQuery(t *testing.T) {
+	pkgs, err := ParseDPKGStatus(strings.NewReader("Package: libssl3\nVersion: 3.0.20-1~deb12u2+b1\nSource: openssl (3.0.20-1~deb12u2)\n\nPackage: zlib1g\nVersion: 1:1.2.13.dfsg-1\nSource: zlib\n\nPackage: tzdata\nVersion: 2025b-0+deb12u1\n\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][2]string{{"openssl", "3.0.20-1~deb12u2"}, {"zlib", "1:1.2.13.dfsg-1"}, {"tzdata", "2025b-0+deb12u1"}}
+	if len(pkgs) != len(want) {
+		t.Fatalf("parsed %d packages, want %d", len(pkgs), len(want))
+	}
+	for i, p := range pkgs {
+		if n, v := p.OSVQuery(); n != want[i][0] || v != want[i][1] {
+			t.Errorf("%s: OSVQuery() = %s %s, want %s %s", p.Name, n, v, want[i][0], want[i][1])
+		}
+	}
+	npm := CatalogPackage{Name: "lodash", Version: "4.17.4", Type: PkgTypeNpm, Source: "ignored"}
+	if n, v := npm.OSVQuery(); n != "lodash" || v != "4.17.4" {
+		t.Errorf("npm: OSVQuery() = %s %s, want its own name", n, v)
+	}
+}

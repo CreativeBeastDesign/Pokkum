@@ -323,19 +323,35 @@ func PrecompressFile(srcPath string, modTime time.Time, opts PrecompressOptions)
 	return nil
 }
 
+// Minimum saving for a sidecar to be worth shipping: at least
+// MinSidecarSavingBytes AND at least 1/MinSidecarSavingRatio of the source.
+// A sidecar that saves less costs more than it returns: every one is a second
+// tar entry (512-byte header plus padding) in the image, a second file for the
+// server to consider, and its whole size again in the layer, to save a few
+// hundred bytes on a response whose headers are about that big.
+const (
+	MinSidecarSavingBytes = 1024
+	MinSidecarSavingRatio = 10
+)
+
+// worthShipping reports whether a compressed copy of compressed bytes is worth
+// keeping next to a source of origSize bytes.
+func worthShipping(origSize, compressed int) bool {
+	saved := origSize - compressed
+	return saved >= MinSidecarSavingBytes && saved*MinSidecarSavingRatio >= origSize
+}
+
 // writeSidecar runs compress into a pooled buffer and writes the result to
-// sidecarPath only when it actually came out smaller than the source, matching
-// the original inline behaviour exactly: a compressor that errors, or output
-// that is not smaller, leaves no sidecar behind and is not an error — the file
-// simply ships uncompressed.
+// sidecarPath only when it saves enough to be worth shipping (worthShipping).
+// A compressor that errors, or output that does not save enough, is not an
+// error: the file simply ships uncompressed, and any sidecar left from an
+// earlier version of the source is removed, since it no longer matches it.
 func writeSidecar(sidecarPath string, srcInfo os.FileInfo, origSize int, compress func(io.Writer) error) {
 	buf := poolutils.GetByteBuffer()
 	defer poolutils.PutByteBuffer(buf)
 
-	if err := compress(buf); err != nil {
-		return
-	}
-	if buf.Len() >= origSize {
+	if err := compress(buf); err != nil || !worthShipping(origSize, buf.Len()) {
+		_ = os.Remove(sidecarPath)
 		return
 	}
 	if err := os.WriteFile(sidecarPath, buf.Bytes(), 0o644); err == nil {

@@ -169,6 +169,20 @@ type AttachSBOMRequest struct {
 	RegistryConfigPath string
 }
 
+// AttachReferrerRequest publishes an arbitrary artifact as an OCI 1.1
+// referrer of an already-pushed image (no tag fallback: an artifact nobody
+// looks up by tag is not worth a tag). Used for the server source maps a
+// layered image leaves out.
+type AttachReferrerRequest struct {
+	Repo               string
+	Subject            v1.Hash
+	ArtifactType       string // config media type, which referrers listings report
+	MediaType          string // media type of the single content layer
+	Content            []byte
+	Insecure           bool
+	RegistryConfigPath string
+}
+
 // AttachSignatureRequest publishes a Cosign signature alongside an
 // already-pushed image.
 //
@@ -366,6 +380,12 @@ type Registry interface {
 	// attachment for a digest the registry does not have produces a dangling
 	// reference that no tool will ever look at twice.
 	AttachSBOM(ctx context.Context, req AttachSBOMRequest) (PublishResult, error)
+
+	// AttachReferrer uploads Content as an OCI 1.1 referrer of Subject. It
+	// fails on a registry without the Referrers API rather than falling back
+	// to a tag. Like AttachSBOM, it must be called only after the subject has
+	// been pushed.
+	AttachReferrer(ctx context.Context, req AttachReferrerRequest) (PublishResult, error)
 
 	// AttachSignature uploads a Cosign signature as a separate image tagged
 	// per SigTag (plus an additive OCI 1.1 referrer where supported — see

@@ -167,7 +167,7 @@ func writeRuntimeFinding(w io.Writer, sig sveltekitutils.RuntimeSignal) {
 func basePresetAdvice(preset ports.BaseImagePreset) string {
 	switch preset {
 	case ports.BaseImageDistroless:
-		return "smallest; no shell, no package manager, no language runtime. The default, and the right answer unless you need one of the others"
+		return "no shell, no package manager, no language runtime. The default, and the right answer unless you need one of the others; Pokkum swaps in the leaner distroless-nossl automatically when nothing you ship needs libstdc++ or libssl"
 	case ports.BaseImageChainguard:
 		return "Chainguard's hardened base; comparable size, its own CVE feed and update cadence"
 	case ports.BaseImageDistrolessNode:

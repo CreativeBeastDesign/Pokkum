@@ -152,8 +152,8 @@ func reconcileStaticStrategy(static, strategyExplicit bool, strategy, base strin
 	if static {
 		effectiveStrategy = "static"
 		if basePreset == "" {
-			preset = core.BaseImageChainguard
-			ref = core.StaticBaseRef
+			preset = core.BaseImageChainguardStatic
+			ref = ""
 		}
 	}
 	return effectiveStrategy, preset, ref, nil
@@ -177,8 +177,8 @@ func TestBuildStaticStrategyReconciliation(t *testing.T) {
 			static:       true,
 			strategy:     "layered", // cobra's default when --strategy isn't passed
 			wantStrategy: "static",
-			wantPreset:   core.BaseImageChainguard,
-			wantRef:      core.StaticBaseRef,
+			wantPreset:   core.BaseImageChainguardStatic,
+			wantRef:      "",
 		},
 		{
 			name:             "static with explicit --strategy=static is equivalent to static alone",
@@ -186,8 +186,8 @@ func TestBuildStaticStrategyReconciliation(t *testing.T) {
 			strategyExplicit: true,
 			strategy:         "static",
 			wantStrategy:     "static",
-			wantPreset:       core.BaseImageChainguard,
-			wantRef:          core.StaticBaseRef,
+			wantPreset:       core.BaseImageChainguardStatic,
+			wantRef:          "",
 		},
 		{
 			name:             "static with explicit --strategy=layered conflicts",

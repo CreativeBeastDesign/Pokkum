@@ -685,3 +685,110 @@ func TestVerifyBaseImage_EmptyTrustedRootJSONLeavesTheDefaultInPlace(t *testing.
 		t.Error("sigstore.DefaultTrustedRootJSON() is empty, so the assertion above distinguishes nothing")
 	}
 }
+
+// TestResolve_FixedPresetSlotNotTrustedWhenRefDiffers guards the 2026-12-05
+// incident: --strategy=static and --hardened shared the "chainguard" slot, so
+// `pokkum base update` re-pinned it to glibc-dynamic and the next static build
+// trusted that entry and shipped glibc. A fixed preset's slot holding an entry
+// that names a different image must be a miss, exactly as for custom slots.
+// (A Ref override stands in for the two chainguard images so the test needs no
+// network; keyRef is the override, which is what the guard compares.)
+func TestResolve_FixedPresetSlotNotTrustedWhenRefDiffers(t *testing.T) {
+	s, _ := newTestRegistry(t)
+	ctx := context.Background()
+	lockPath := filepath.Join(t.TempDir(), "pokkum.lock")
+
+	otherRef := pushImage(t, s, "chainguard/glibc-dynamic:latest", ports.LinuxAMD64)
+	wantedRef := pushImage(t, s, "chainguard/static:latest", ports.LinuxAMD64)
+	otherDigest := digestOf(t, otherRef)
+	wantedDigest := digestOf(t, wantedRef)
+	if otherDigest == wantedDigest {
+		t.Fatalf("fixture is degenerate: both images have digest %s", otherDigest)
+	}
+	otherParsed, err := name.ParseReference(otherRef, name.WeakValidation)
+	if err != nil {
+		t.Fatalf("ParseReference: %v", err)
+	}
+	seedLockfile(t, lockPath, map[string]ports.BaseLockEntry{
+		string(ports.BaseImageChainguard): {
+			Ref:       otherRef,
+			Digest:    otherDigest.String(),
+			PinnedRef: pinnedRef(otherParsed, otherDigest),
+			UpdatedAt: "2026-01-02T03:04:05Z",
+		},
+	})
+
+	got, err := NewResolver(nil).Resolve(ctx, ports.BaseImageRequest{
+		Preset:       ports.BaseImageChainguard,
+		Ref:          wantedRef,
+		LockfilePath: lockPath,
+		Platforms:    []ports.Platform{ports.LinuxAMD64},
+		AllowStatic:  true, // the wanted image is a static base, as in a --strategy=static build
+	})
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if got.Digest == otherDigest {
+		t.Fatalf("Resolve(%s) returned %s's content (%s): a fixed-preset lock entry naming a different image was trusted", wantedRef, otherRef, got.Digest)
+	}
+	if got.Digest != wantedDigest {
+		t.Fatalf("Resolve = %s, want %s", got.Digest, wantedDigest)
+	}
+	entry := loadLockfile(t, lockPath).Bases[string(ports.BaseImageChainguard)]
+	if entry.Digest != wantedDigest.String() || !sameLockedRef(entry.Ref, wantedRef) {
+		t.Errorf("slot not re-pinned to the image asked for: %+v", entry)
+	}
+}
+
+// TestFixedPresetsNameDistinctImages pins the invariant the chainguard-static
+// preset restores: every fixed preset's default reference is unique, because
+// the preset string is the pokkum.lock key.
+func TestFixedPresetsNameDistinctImages(t *testing.T) {
+	seen := map[string]ports.BaseImagePreset{}
+	for _, p := range []ports.BaseImagePreset{
+		ports.BaseImageDistroless, ports.BaseImageDistrolessNoSSL, ports.BaseImageChainguard,
+		ports.BaseImageChainguardStatic, ports.BaseImageDistrolessNode,
+	} {
+		ref, ok := p.DefaultRef()
+		if !ok || !p.Valid() {
+			t.Fatalf("preset %q: DefaultRef ok=%v Valid=%v", p, ok, p.Valid())
+		}
+		if prev, dup := seen[ref]; dup {
+			t.Errorf("presets %q and %q both default to %s: they would fight over one image identity", prev, p, ref)
+		}
+		seen[ref] = p
+		if _, ok := p.DefaultKeylessIdentity(); !ok {
+			t.Errorf("preset %q has no keyless identity: its default verification would fail closed on every build", p)
+		}
+	}
+}
+
+// TestResolve_UpdateBaseKeepsScanRecordForSameDigest: --update-base rewrites
+// the lock entry; when the digest did not move, the scan record (fixable/
+// unfixed split, reuse key) belongs to it as much as max_severity does.
+func TestResolve_UpdateBaseKeepsScanRecordForSameDigest(t *testing.T) {
+	s, _ := newTestRegistry(t)
+	ctx := context.Background()
+	lockPath := filepath.Join(t.TempDir(), "pokkum.lock")
+	ref := pushImage(t, s, "app/scan-carry:v1", ports.LinuxAMD64)
+	d := digestOf(t, ref)
+	parsed, err := name.ParseReference(ref, name.WeakValidation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := &ports.ScanRecord{MaxFixableSeverity: ports.SeverityHigh, InputKey: "k1"}
+	seedLockfile(t, lockPath, map[string]ports.BaseLockEntry{lockKeyFor(ports.BaseImageCustom, ref): {
+		Ref: ref, Digest: d.String(), PinnedRef: pinnedRef(parsed, d),
+		LastScannedAt: "2026-12-06T00:00:00Z", MaxSeverity: string(ports.SeverityCritical), Scan: rec,
+	}})
+	if _, err := NewResolver(nil).Resolve(ctx, ports.BaseImageRequest{
+		Preset: ports.BaseImageCustom, Ref: ref, LockfilePath: lockPath,
+		Platforms: []ports.Platform{ports.LinuxAMD64}, UpdateBase: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := loadLockfile(t, lockPath).Bases[lockKeyFor(ports.BaseImageCustom, ref)]
+	if got.Scan == nil || got.Scan.InputKey != "k1" || got.Scan.MaxFixableSeverity != ports.SeverityHigh {
+		t.Fatalf("scan record dropped by --update-base on an unchanged digest: %+v", got.Scan)
+	}
+}

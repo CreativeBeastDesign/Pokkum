@@ -126,7 +126,8 @@ func ValidateSnapshot(snap AdvisorySnapshot) error {
 }
 
 // affects reports whether version v falls in any of a's ranges, and returns
-// that range's fix ("" when the range has none).
+// that range's fix: the fixed version, "> last_affected" for a range bounded
+// that way, or "" for an unbounded range (no fix exists).
 //
 // The lower bound only excludes v when introduced is provably newer than v.
 // compareVersions resolves an unorderable pair to -1 (see its doc comment),
@@ -149,7 +150,12 @@ func (a EmbeddedAdvisory) affects(v string) (fixed string, ok bool) {
 			}
 		case r.LastAffected != "":
 			if compareVersions(v, cleanVersion(r.LastAffected)) <= 0 {
-				return "", true
+				// Bounded above: every release after last_affected is
+				// unaffected, so upgrading fixes it. Reported as "> X" so
+				// the finding is FIXABLE for --fail-on-cve's default
+				// fixable-only gate (ports.Vulnerability.Fixable); only an
+				// unbounded range ("default" below) has no fix.
+				return "> " + cleanVersion(r.LastAffected), true
 			}
 		default:
 			return "", true

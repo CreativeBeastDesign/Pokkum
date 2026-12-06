@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"io"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -315,7 +316,7 @@ func TestPrecompressDirectory(t *testing.T) {
 	cssFile := filepath.Join(tmpDir, "style.css")
 	pngFile := filepath.Join(tmpDir, "logo.png")
 
-	largeContent := []byte(strings.Repeat("var x = 12345;\n", 50))
+	largeContent := []byte(strings.Repeat("var x = 12345;\n", 200))
 	_ = os.WriteFile(jsFile, largeContent, 0o644)
 	_ = os.WriteFile(cssFile, largeContent, 0o644)
 	_ = os.WriteFile(pngFile, []byte("PNG_MOCK_DATA"), 0o644)
@@ -342,5 +343,58 @@ func TestPrecompressDirectory(t *testing.T) {
 	// png must NOT have sidecars
 	if _, err := os.Stat(pngFile + ".gz"); !os.IsNotExist(err) {
 		t.Errorf("png should not have .gz sidecar")
+	}
+}
+
+// TestPrecompressFile_SkipsSidecarsNotWorthShipping pins the minimum saving:
+// a compressed copy that saves under 1 KB or under 10% is not written, and a
+// sidecar left from an earlier, compressible version of the file is removed
+// rather than served for content it no longer matches.
+func TestPrecompressFile_SkipsSidecarsNotWorthShipping(t *testing.T) {
+	dir := t.TempDir()
+	opts := precompressutils.PrecompressOptions{Gzip: true, Brotli: true}
+
+	small := filepath.Join(dir, "small.js") // ~750 B, compresses well but saves < 1 KB
+	if err := os.WriteFile(small, []byte(strings.Repeat("var x = 12345;\n", 50)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := precompressutils.PrecompressFile(small, time.Time{}, opts); err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{".gz", ".br"} {
+		if _, err := os.Stat(small + ext); !os.IsNotExist(err) {
+			t.Errorf("%s written for a file where it saves under 1 KB", ext)
+		}
+	}
+
+	// Compressible first: sidecars are written.
+	f := filepath.Join(dir, "app.js")
+	if err := os.WriteFile(f, []byte(strings.Repeat("var x = 12345;\n", 400)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := precompressutils.PrecompressFile(f, time.Time{}, opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(f + ".gz"); err != nil {
+		t.Fatalf("compressible file got no .gz: %v", err)
+	}
+	// Then overwritten in place with incompressible bytes: the old sidecars
+	// must go, not linger as copies of the previous content.
+	noise := make([]byte, 8192)
+	rand.New(rand.NewSource(7)).Read(noise)
+	later := time.Now().Add(time.Hour)
+	if err := os.WriteFile(f, noise, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(f, later, later); err != nil {
+		t.Fatal(err)
+	}
+	if err := precompressutils.PrecompressFile(f, time.Time{}, opts); err != nil {
+		t.Fatal(err)
+	}
+	for _, ext := range []string{".gz", ".br"} {
+		if _, err := os.Stat(f + ext); !os.IsNotExist(err) {
+			t.Errorf("stale %s sidecar of the previous content left behind", ext)
+		}
 	}
 }

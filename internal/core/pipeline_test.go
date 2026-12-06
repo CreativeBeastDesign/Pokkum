@@ -247,6 +247,10 @@ func (m *mockRegistry) AttachSignature(ctx context.Context, req ports.AttachSign
 	return ports.PublishResult{Ref: req.Repo + ":" + ports.SigTag(req.Subject), Tags: []string{ports.SigTag(req.Subject)}}, nil
 }
 
+func (m *mockRegistry) AttachReferrer(ctx context.Context, req ports.AttachReferrerRequest) (ports.PublishResult, error) {
+	return ports.PublishResult{Ref: req.Repo + "@sha256:" + strings.Repeat("0", 64)}, nil
+}
+
 func (m *mockRegistry) AttachAttestation(ctx context.Context, req ports.AttachAttestationRequest) (ports.PublishResult, error) {
 	if m.attachAttestationFn != nil {
 		return m.attachAttestationFn(ctx, req)

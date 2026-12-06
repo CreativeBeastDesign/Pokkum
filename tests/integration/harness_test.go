@@ -38,6 +38,11 @@ func TestMain(m *testing.M) {
 	}
 	defer os.RemoveAll(dir)
 	os.Setenv("DOCKER_CONFIG", dir)
+	// Isolate the layer cache too: left at the developer's real cache, the
+	// cached supervisor/static/Bun layers come back as whatever an earlier
+	// build stored, and the golden manifests cannot see a change to how
+	// those layers are written (see the packager TestMain, 2026-12-05).
+	os.Setenv("POKKUM_CACHE_DIR", dir)
 
 	os.Exit(m.Run())
 }
@@ -234,7 +239,7 @@ func (h *RegistryHarness) FetchLayerMembers(t *testing.T, layer v1.Layer) []TarM
 // writes each regular file's actual bytes to disk so callers can point real
 // file-serving logic (e.g. supervisor/cmd/pokkum-static's handler) at the
 // extracted tree and exercise it with real Range/ETag/Content-Encoding
-// requests against real files (including .gz/.br/.zst sidecars).
+// requests against real files (including .gz/.br sidecars).
 //
 // It reads layer.Uncompressed(), not layer.Compressed(): callers need actual
 // file bytes, not the gzip'd layer blob.
@@ -363,7 +368,7 @@ var (
 	// prerendered/index.html file. It must be at least 64 bytes with genuine
 	// repetition so internal/adapters/precompressutils's PrecompressFile (which
 	// skips files under 64 bytes and only keeps sidecars with real compression
-	// savings) actually produces .gz/.br/.zst sidecars for it.
+	// savings) actually produces .gz/.br sidecars for it.
 	fakePrerenderedHTML = bytes.Repeat([]byte("<!doctype html><html><body><h1>Pokkum fixture page</h1></body></html>\n"), 20)
 )
 

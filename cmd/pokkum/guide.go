@@ -343,6 +343,11 @@ build
 
 security
   fail_on_cve           low|medium|high|critical. Unset means warn-only.
+                        Only findings that HAVE a fix count by default
+                        (like trivy's ignore-unfixed mode); unfixed ones
+                        are still reported.
+  fail_on_unfixed       bool. Default false. Count findings with no
+                        available fix toward fail_on_cve as well.
   verify_base           bool. Verify the base image signature before use.
   allow_incomplete_scans  bool. Default false: an incomplete vulnerability
                         lookup blocks the build rather than passing quietly.

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -52,6 +53,24 @@ const (
 	// the status code matters; the body is drained so the connection closes
 	// cleanly, and the first bytes are kept for the log line on a failure.
 	readyBodyLimit = 4 << 10
+
+	// fastReadyInterval is the re-check period used until the first
+	// successful check. An application that is still booting is probed several
+	// times a second so a rollout turns ready within ~150 ms of the app
+	// becoming ready, instead of lagging by up to defaultReadyInterval. Once a
+	// check succeeds the loop drops to p.interval for good. The effective fast
+	// period never exceeds p.interval.
+	fastReadyInterval = 150 * time.Millisecond
+
+	// readyBodyDrainLimit bounds how much of an oversized readiness body is
+	// discarded after the logged head, so the keep-alive connection can be
+	// reused without letting a misbehaving endpoint stream unbounded data.
+	readyBodyDrainLimit = 64 << 10
+
+	// readyIdleConnTimeout closes the readiness client's idle keep-alive
+	// connection if no tick uses it (the loop ticks every p.interval, so this
+	// only matters for a stalled loop).
+	readyIdleConnTimeout = 30 * time.Second
 )
 
 // ProbeServer serves the liveness and readiness endpoints a container runtime
@@ -110,6 +129,16 @@ type ProbeServer struct {
 	// connect to an HTTP GET of this path on the application (UseReadyPath).
 	// Written once before Serve starts the loop and read only by the loop.
 	readyPath string
+
+	// client is the readiness HTTP client, built on first use and reused for
+	// every tick: one Transport (with a keep-alive connection to the loopback
+	// app) instead of a fresh Client+Transport per tick. Per-probe timeouts
+	// still come from the request context (readyRequestTimeout), so a hung
+	// app cannot wedge the loop whatever the connection state. Built lazily,
+	// not in NewProbeServer, so a test that swaps p.dialer after construction
+	// is honoured.
+	client     *http.Client
+	clientOnce sync.Once
 
 	// lastReadyDetail is the outcome the loop last logged, so a failing
 	// readiness endpoint produces one log line per change instead of one per
@@ -211,6 +240,7 @@ func (p *ProbeServer) serve(ctx context.Context, ln net.Listener) {
 func (p *ProbeServer) Shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), probeShutdownTimeout)
 	defer cancel()
+	p.closeReadyClient()
 	if err := p.srv.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		p.log.Warn("probe server did not shut down cleanly", "error", err)
 	}
@@ -262,19 +292,33 @@ func (p *ProbeServer) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 // because it lets a load balancer keep sending traffic to an application that
 // has since stopped accepting connections.
 func (p *ProbeServer) runReadinessLoop(ctx context.Context) {
+	// The keep-alive connection must not outlive the loop.
+	defer p.closeReadyClient()
+
 	// Check once immediately rather than waiting for the first tick, so
 	// readiness converges promptly after the application starts listening
 	// instead of lagging by up to a full interval.
 	p.checkReady(ctx)
 
-	ticker := time.NewTicker(p.interval)
-	defer ticker.Stop()
+	// Probe fast until the first success, then settle on p.interval. Only the
+	// FIRST success switches: a later failure keeps the normal cadence, since
+	// a flapping app does not need to be polled harder.
+	period := p.interval
+	if !p.ready.Load() && fastReadyInterval < period {
+		period = fastReadyInterval
+	}
+	timer := time.NewTimer(period)
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			p.checkReady(ctx)
+			if period != p.interval && p.ready.Load() {
+				period = p.interval
+			}
+			timer.Reset(period)
 		}
 	}
 }
@@ -327,22 +371,14 @@ func (p *ProbeServer) checkReadyPath(ctx context.Context) (bool, string) {
 	}
 	req.Header.Set("User-Agent", "pokkum-init/"+version+" (readiness)")
 
-	client := &http.Client{
-		// The injected dialer, so tests can drive this path exactly like the
-		// TCP check. No keep-alive: one short-lived connection per tick, the
-		// same footprint as the dial it replaces.
-		Transport: &http.Transport{DialContext: p.dialer, DisableKeepAlives: true},
-		// A redirect is an answer, not a detour to follow: an auth hook
-		// bouncing /api/ready to /login means the endpoint is not reachable
-		// as configured, and following it would report the login page's 200.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	resp, err := client.Do(req) //nolint:gosec // G704: loopback host, validated path (see above)
+	resp, err := p.readyClient().Do(req) //nolint:gosec // G704: loopback host, validated path (see above)
 	if err != nil {
 		return false, "readiness endpoint unreachable: " + err.Error()
 	}
 	defer func() { _ = resp.Body.Close() }()
 	head, _ := io.ReadAll(io.LimitReader(resp.Body, readyBodyLimit))
+	// Drain a bounded remainder so the connection returns to the idle pool.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, readyBodyDrainLimit))
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return true, "ready"
@@ -361,6 +397,41 @@ func (p *ProbeServer) checkReadyPath(ctx context.Context) (bool, string) {
 		detail += ": " + body
 	}
 	return false, detail
+}
+
+// readyClient returns the shared readiness client, building it on first use.
+func (p *ProbeServer) readyClient() *http.Client {
+	p.clientOnce.Do(func() {
+		p.client = &http.Client{
+			// The injected dialer, so tests can drive this path exactly like
+			// the TCP check. Keep-alive on: the app is on loopback, one idle
+			// connection is cheap, and reusing it saves a connect per tick. A
+			// connection the app closed meanwhile is retried on a fresh one by
+			// the transport (GET is idempotent).
+			Transport: &http.Transport{
+				DialContext:         p.dialer,
+				MaxIdleConns:        1,
+				MaxIdleConnsPerHost: 1,
+				IdleConnTimeout:     readyIdleConnTimeout,
+				// Belt and braces beside the per-request context deadline.
+				ResponseHeaderTimeout: readyRequestTimeout,
+			},
+			// A redirect is an answer, not a detour to follow: an auth hook
+			// bouncing /api/ready to /login means the endpoint is not
+			// reachable as configured, and following it would report the
+			// login page's 200.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+	})
+	return p.client
+}
+
+// closeReadyClient drops the idle keep-alive connection, if a client exists.
+func (p *ProbeServer) closeReadyClient() {
+	if p.readyPath == "" {
+		return
+	}
+	p.readyClient().CloseIdleConnections()
 }
 
 // recordReady stores the result and logs only when the outcome changes.

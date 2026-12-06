@@ -86,10 +86,10 @@ func TestEmbeddedAdvisory_Affects(t *testing.T) {
 	}{
 		{"1.9.9", false, ""}, // below the first introduced
 		{"2.0.0", true, "2.4.3"},
-		{"^2.2.0", true, "2.4.3"}, // range specifiers are cleaned like elsewhere
-		{"2.4.3", false, ""},      // fixed is exclusive
-		{"2.10.0", false, ""},     // numeric, not lexicographic
-		{"3.1.0", true, ""},       // last_affected is inclusive
+		{"^2.2.0", true, "2.4.3"},  // range specifiers are cleaned like elsewhere
+		{"2.4.3", false, ""},       // fixed is exclusive
+		{"2.10.0", false, ""},      // numeric, not lexicographic
+		{"3.1.0", true, "> 3.1.0"}, // last_affected is inclusive, and bounded means fixable (any later release)
 		{"3.1.1", false, ""},
 		{"5.2.0", true, ""},            // unfixed
 		{"workspace:*", true, "2.4.3"}, // unorderable: fail safe, treat as affected
@@ -123,8 +123,8 @@ func bunAdvisories(vs []ports.Vulnerability) []ports.Vulnerability {
 
 // TestScan_ToolchainChecksRequestedBunVersion guards the directory scan
 // against checking the default Bun instead of the one the build embeds. The
-// default (1.4.4) is clean in the snapshot and 1.4.3 is not, so a scan that
-// ignored BunVersion would report nothing for 1.4.3.
+// default (1.4.5) is clean in the snapshot and 1.4.3 and 1.4.4 are not, so a
+// scan that ignored BunVersion would report nothing for them.
 func TestScan_ToolchainChecksRequestedBunVersion(t *testing.T) {
 	for _, tc := range []struct {
 		bunVersion string
@@ -132,7 +132,8 @@ func TestScan_ToolchainChecksRequestedBunVersion(t *testing.T) {
 	}{
 		{"", false}, // DefaultBunVersion
 		{"1.4.3", true},
-		{"1.4.4", false},
+		{"1.4.4", true}, // GHSA-p268-p2w7-qr8x, fixed in 1.4.5
+		{"1.4.5", false},
 	} {
 		res, err := NewAdapter(nil).Scan(context.Background(), ports.ScanRequest{
 			Target:     cleanKitProjectDir(t),

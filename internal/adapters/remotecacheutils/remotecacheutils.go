@@ -227,6 +227,8 @@ type InputParams struct {
 	NoPrune                   bool                   `json:"no_prune"`
 	KeepVendor                []string               `json:"keep_vendor"`
 	NoPrecompress             bool                   `json:"no_precompress"`
+	PrecompressZstd           bool                   `json:"precompress_zstd,omitempty"`
+	NoPruneUnreachable        bool                   `json:"no_prune_unreachable,omitempty"`
 	NoStrip                   bool                   `json:"no_strip"`
 	NoInject                  bool                   `json:"no_inject"`
 	NoMinify                  bool                   `json:"no_minify"`
@@ -531,6 +533,8 @@ func (c *Cacher) ComputeInputHash(_ context.Context, req ports.RemoteCacheInputR
 		NoPrune:                   req.NoPrune,
 		KeepVendor:                slices.Clone(req.KeepVendor),
 		NoPrecompress:             req.NoPrecompress,
+		PrecompressZstd:           req.PrecompressZstd,
+		NoPruneUnreachable:        req.NoPruneUnreachable,
 		NoStrip:                   req.NoStrip,
 		NoInject:                  req.NoInject,
 		NoMinify:                  req.NoMinify,

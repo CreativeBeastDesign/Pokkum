@@ -123,6 +123,11 @@ SUPERVISOR_BIN := ./internal/adapters/supervisor/bin
 # bump cannot leave this behind.
 GO_PINNED_TOOLCHAIN := go$(shell awk '/^go [0-9]/{print $$2; exit}' go.mod)
 
+# Both PID-1 binaries are built with -tags nethttpomithttp2: they serve plain
+# HTTP/1.1 only, so net/http's bundled HTTP/2 stack is unreachable code
+# (-0.4 MB pokkum-static, -0.6 MB pokkum-init, measured 2026-12-05). The tag is
+# mirrored in internal/adapters/staticserver/blob_freshness_test.go, which also
+# reads it back out of the embedded blobs' build info.
 supervisor:  ##  Cross-compile + zstd-compress supervisor binaries for Linux amd64/arm64
 	@echo "Building + compressing supervisor binaries..."
 	@mkdir -p $(SUPERVISOR_BIN)
@@ -131,6 +136,7 @@ supervisor:  ##  Cross-compile + zstd-compress supervisor binaries for Linux amd
 		GOTOOLCHAIN=$(GO_PINNED_TOOLCHAIN) CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build \
 			-trimpath \
 			-buildvcs=false \
+			-tags nethttpomithttp2 \
 			-ldflags "-s -w" \
 			-o $$stage/pokkum-init-linux-$$arch \
 			./supervisor/cmd/pokkum-init || { rm -rf $$stage; exit 1; }; \
@@ -157,6 +163,7 @@ static-server:  ##  Cross-compile + zstd-compress static server binaries for Lin
 		GOTOOLCHAIN=$(GO_PINNED_TOOLCHAIN) CGO_ENABLED=0 GOOS=linux GOARCH=$$arch go build \
 			-trimpath \
 			-buildvcs=false \
+			-tags nethttpomithttp2 \
 			-ldflags "-s -w" \
 			-o $$stage/pokkum-static-linux-$$arch \
 			./supervisor/cmd/pokkum-static || { rm -rf $$stage; exit 1; }; \

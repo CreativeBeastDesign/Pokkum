@@ -53,7 +53,20 @@ func TestMain(m *testing.M) {
 	}
 	defer os.RemoveAll(dir)
 	os.Setenv("DOCKER_CONFIG", dir)
-	os.Exit(m.Run())
+	// The Resolver's on-disk blob cache defaults to the developer's real
+	// cache directory; a warm one there would answer for the registry and
+	// make every request-counting assertion here a test of the cache (see
+	// Lessons.md 2026-12-05). Tests that exercise the cache pass their own
+	// directory with WithBlobCacheDir.
+	cacheDir, err := os.MkdirTemp("", "pokkum-baseimage-cache")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "baseimage: TestMain: MkdirTemp:", err)
+		os.Exit(1)
+	}
+	os.Setenv("POKKUM_CACHE_DIR", cacheDir)
+	code := m.Run()
+	_ = os.RemoveAll(cacheDir)
+	os.Exit(code)
 }
 
 // --- test fixtures -----------------------------------------------------

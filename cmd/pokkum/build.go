@@ -20,6 +20,7 @@ import (
 
 	"github.com/CreativeBeastDesign/pokkum/internal/adapters/assetoverlay"
 	"github.com/CreativeBeastDesign/pokkum/internal/adapters/baseimage"
+	"github.com/CreativeBeastDesign/pokkum/internal/adapters/blobcacheutils"
 	"github.com/CreativeBeastDesign/pokkum/internal/adapters/bunexec"
 	"github.com/CreativeBeastDesign/pokkum/internal/adapters/bunruntime"
 	"github.com/CreativeBeastDesign/pokkum/internal/adapters/config"
@@ -168,12 +169,18 @@ type buildFlags struct {
 	readyPath      string
 
 	failOnCVE               string
+	failOnUnfixed           bool
+	reuseScan               bool
+	rescan                  bool
 	allowIncomplete         bool
 	allowServerCodeInStatic bool
 	vexOutput               string
 	noPrune                 bool
+	noBaseCache             bool
 	keepVendor              []string
 	noPrecompress           bool
+	precompressZstd         bool
+	noPruneUnreachable      bool
 	noStrip                 bool
 	noCache                 bool
 	stubLauncher            bool
@@ -364,7 +371,8 @@ to the OS temp directory instead (os.tmpdir() from node:os, or $TMPDIR).`,
 		"The app's own readiness endpoint (e.g. /api/ready), polled by pokkum-init to answer /readyz; written to POKKUM_READY_PATH. "+
 			"Default: auto-detected from a src/routes/api/ready/+server.(ts|js) route, else readiness stays a TCP connect to the app port. 'off' disables auto-detection")
 	cmd.Flags().StringVar(&flags.failOnCVE, "fail-on-cve", "",
-		"Fail build if base image vulnerabilities exceed threshold (low, medium, high, critical; default warn-only)")
+		"Fail build if base image vulnerabilities exceed threshold (low, medium, high, critical; default warn-only). Only findings that have a fix count unless --fail-on-unfixed is set")
+	registerScanPolicyFlags(cmd, flags)
 	cmd.Flags().BoolVar(&flags.allowServerCodeInStatic, "allow-server-code-in-static", false,
 		"Proceed with --strategy=static even when the project contains code SvelteKit cannot prerender "+
 			"(an escape hatch for a false positive in that check; the build will still fail inside SvelteKit if the check was right)")
@@ -372,6 +380,8 @@ to the OS temp directory instead (os.tmpdir() from node:os, or $TMPDIR).`,
 		"Allow build to succeed even if base image vulnerability database lookups fail (default: fail closed when --fail-on-cve is active)")
 	cmd.Flags().StringVar(&flags.vexOutput, "vex-output", "",
 		"Write a real OpenVEX document (https://openvex.dev) covering this build's active security.vex_exemptions (.pokkum.yaml) to the given path. No-op if there are no active exemptions.")
+	cmd.Flags().BoolVar(&flags.noBaseCache, "no-base-cache", false,
+		"Bypass the shared, digest-verified on-disk base-image blob cache for this build (same as POKKUM_NO_BASE_CACHE=1); image bytes are identical either way")
 	cmd.Flags().BoolVar(&flags.noPrune, "no-prune", false,
 		"Disable build-time stripping of non-runtime files (*.d.ts, *.map, tests, docs) from the vendor layer")
 	cmd.Flags().StringSliceVar(&flags.keepVendor, "keep-vendor", nil,
@@ -381,7 +391,11 @@ to the OS temp directory instead (os.tmpdir() from node:os, or $TMPDIR).`,
 	cmd.Flags().StringSliceVar(&flags.assetOverlayFrom, "asset-overlay-from", nil,
 		"Explicit image ref(s) to pull --asset-overlay content from instead of auto-discovering the predecessor chain, repeatable. Truncated to --asset-overlay's <n> if longer. Ignored unless --asset-overlay is also set")
 	cmd.Flags().BoolVar(&flags.noPrecompress, "no-precompress", false,
-		"Disable build-time static asset pre-compression (.gz, .br, .zst)")
+		"Disable build-time static asset pre-compression (.gz, .br)")
+	cmd.Flags().BoolVar(&flags.precompressZstd, "precompress-zstd", false,
+		"Also write .zst copies of static assets (--strategy=static). Off by default: pokkum-static prefers br and gzip, so .zst is served only to clients that refuse both (env: POKKUM_PRECOMPRESS_ZSTD)")
+	cmd.Flags().BoolVar(&flags.noPruneUnreachable, "no-prune-unreachable", false,
+		"Keep node_modules JavaScript files that no entry point, import or file-name mention can reach (pruned by default; env: POKKUM_NO_PRUNE_UNREACHABLE)")
 	cmd.Flags().BoolVar(&flags.noStrip, "no-strip", false,
 		"Disable build-time stripping of unneeded debug symbols from native .node ELF addons")
 	cmd.Flags().BoolVar(&flags.noCache, "no-cache", false,
@@ -417,6 +431,15 @@ func runBuild(ctx context.Context, logger *slog.Logger, flags *buildFlags, args 
 
 	logger.Debug("build command started", "project_dir", projectDir)
 
+	// The base-image resolver reads POKKUM_NO_BASE_CACHE per resolve (see
+	// blobcacheutils.Disabled), so the flag is applied through the same
+	// switch instead of threading a field through ports and core.
+	if flags.noBaseCache {
+		if err := os.Setenv(blobcacheutils.EnvDisable, "1"); err != nil {
+			return fmt.Errorf("--no-base-cache: %w", err)
+		}
+	}
+
 	// outputFormat gates every stdout-shaped decision below: whether
 	// core.Build's own raw-ref stdout line is suppressed, whether a failure
 	// gets a JSON error envelope in addition to the returned error, and
@@ -451,6 +474,9 @@ func runBuild(ctx context.Context, logger *slog.Logger, flags *buildFlags, args 
 		DryRun:        flags.dryRun,
 		PrintManifest: flags.printManifest,
 	}
+	if flags.reuseScan && flags.rescan {
+		return buildFail(os.Stdout, outputFormat, fmt.Errorf("cannot specify both --reuse-scan and --rescan"))
+	}
 
 	// Normalize and validate here as well as inside core.Build, so that a bad
 	// flag combination is reported before the composition root builds
@@ -459,6 +485,7 @@ func runBuild(ctx context.Context, logger *slog.Logger, flags *buildFlags, args 
 	if err := req.Validate(); err != nil {
 		return buildFail(os.Stdout, outputFormat, fmt.Errorf("validation failed: %w", err))
 	}
+	opts.ScanReuse, opts.ConfirmScanReuse = scanReuseOptions(flags, req.Output.Mode, outputFormat, os.Stdin, os.Stderr)
 
 	// The result carries the full summary, and in text mode the reference has
 	// already gone to stdout by the time Build returns (core.Build's own
@@ -741,10 +768,12 @@ func buildDeps(logger *slog.Logger, stdout io.Writer) core.Deps {
 
 		SBOM:                    sbom.NewGenerator(logger),
 		NativeInspector:         nativeinspect.NewClosuredAdapter(),
+		SharedLibs:              nativeinspect.NewSharedLibraryChecker(),
 		SLSAGenerator:           slsa.NewGenerator(logger),
 		CosignSigner:            cosign.NewSigner(logger),
 		DSSESigner:              dsse.NewSigner(logger),
 		Scanner:                 scanner.NewAdapter(logger),
+		ScanRecords:             scanner.LockRecordStore{},
 		SecretGuard:             secretguard.NewAdapter(),
 		EnvBakeDetector:         envbake.NewAdapter(),
 		StaticViabilityAnalyzer: staticviability.NewAdapter(),
@@ -1032,12 +1061,12 @@ func buildRequestFromResolvedConfig(ctx context.Context, logger *slog.Logger, fl
 	// a real project: 44.3MB, of which roughly 34MB was base the server never
 	// touches, for a feature whose entire pitch is not shipping a runtime.
 	if strategy == "static" && basePreset == "" {
-		// Chainguard preset, not distroless: StaticBaseRef is chainguard/static,
-		// and the preset is the pokkum.lock key. Keying it "distroless" makes a
-		// project that already has a distroless entry resolve back to
-		// cc-debian12 — verified by doing it.
-		req.BaseImage.Preset = core.BaseImageChainguard
-		req.BaseImage.Ref = core.StaticBaseRef
+		// Its own preset, because the preset is the pokkum.lock key. Keying it
+		// "distroless" made a project with a distroless entry resolve back to
+		// cc-debian12; keying it "chainguard" (until 2026-12-05) let
+		// `pokkum base update` re-pin the slot to glibc-dynamic, so the next
+		// static build silently shipped glibc. Both verified by doing it.
+		req.BaseImage.Preset = core.BaseImageChainguardStatic
 	}
 
 	// Compile options
@@ -1070,6 +1099,9 @@ func buildRequestFromResolvedConfig(ctx context.Context, logger *slog.Logger, fl
 		NoPrecompress: flags.noPrecompress,
 		NoStrip:       flags.noStrip,
 		NoCache:       noCacheSetting,
+
+		PrecompressZstd:    flags.precompressZstd || envTruthy("POKKUM_PRECOMPRESS_ZSTD"),
+		NoPruneUnreachable: flags.noPruneUnreachable || envTruthy("POKKUM_NO_PRUNE_UNREACHABLE"),
 
 		AssetOverlayGenerations: flags.assetOverlay,
 		AssetOverlayFrom:        flags.assetOverlayFrom,
@@ -1360,6 +1392,7 @@ func buildRequestFromResolvedConfig(ctx context.Context, logger *slog.Logger, fl
 	} else {
 		req.AllowServerCodeInStatic = flags.allowServerCodeInStatic
 	}
+	req.FailOnUnfixed = resolveFailOnUnfixed(flags.failOnUnfixed, projCfg)
 	if !flags.allowIncomplete && projCfg != nil && projCfg.Security.AllowIncompleteScans != nil && *projCfg.Security.AllowIncompleteScans {
 		req.AllowIncompleteScan = true
 	} else {
@@ -1635,4 +1668,10 @@ func resolveReadyPath(logger *slog.Logger, projectDir, strategy, flagValue, conf
 		logger.Info("readiness: /readyz will follow the app's own endpoint", "path", route.URLPath, "file", route.File)
 		return route.URLPath, nil
 	}
+}
+
+// envTruthy reports whether the environment variable is set to 1, true or yes.
+func envTruthy(name string) bool {
+	v := strings.TrimSpace(os.Getenv(name))
+	return v == "1" || strings.EqualFold(v, "true") || strings.EqualFold(v, "yes")
 }

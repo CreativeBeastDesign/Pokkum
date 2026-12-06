@@ -32,7 +32,7 @@ import (
 // Key format: "<version>/<target-name>" (e.g. "1.2.2/bun-linux-x64").
 //
 // These entries are a fast, network-free path for ports.DefaultBunVersion
-// (1.4.4) plus the most recent handful of Bun releases as of 2026-10-25 and
+// (1.4.5) plus the most recent handful of Bun releases as of 2026-12-05 and
 // the previous default (1.2.2) —
 // not the only source of integrity verification. Any version not listed
 // here still gets verified, via fetchVerifiedChecksum below, against Bun's
@@ -63,6 +63,12 @@ var pinnedReleaseChecksums = map[string]string{
 	"1.2.2/bun-linux-x64":          "3f4efb8afd1f84ac2a98c04661c898561d1d35527d030cb4571e99b7c85f5079",
 	"1.2.2/bun-linux-x64-baseline": "cad7756a6ee16f3432a328f8023fc5cd431106822eacfa6d6d3afbad6fdc24db",
 	"1.2.2/bun-linux-aarch64":      "d1dbaa3e9af24549fad92bdbe4fb21fa53302cd048a8f004e85a240984c93d4d",
+
+	// Verified by scripts/pin-bun-checksums against a real, GPG-signed
+	// SHASUMS256.txt.asc (2026-12-05).
+	"1.4.5/bun-linux-x64":          "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb",
+	"1.4.5/bun-linux-x64-baseline": "dcb23a18a1c2fff12d57bcef696dbbb42eb67fde29f43816ecb595459a24c463",
+	"1.4.5/bun-linux-aarch64":      "18656a3bf0ea5641f5796ae4213b75255579a70a0fded2f337933785568cdf84",
 
 	// Verified by scripts/pin-bun-checksums against a real, GPG-signed
 	// SHASUMS256.txt.asc for each version below (2026-10-25).

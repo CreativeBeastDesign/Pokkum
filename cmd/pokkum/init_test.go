@@ -347,8 +347,10 @@ func TestInit_RuntimeDefaultFollowsTheLockfile(t *testing.T) {
 		if loaded.Runtime != "" && loaded.Runtime != string(ports.RuntimeBun) {
 			t.Errorf("Runtime = %q, want bun or unset", loaded.Runtime)
 		}
-		if loaded.Base != string(ports.BaseImageDistroless) {
-			t.Errorf("Base = %q, want %q", loaded.Base, ports.BaseImageDistroless)
+		// The default is written as no base: an explicit `base: distroless`
+		// would opt the project out of the lean and static defaults.
+		if loaded.Base != "" {
+			t.Errorf("Base = %q, want unset (the default)", loaded.Base)
 		}
 	})
 }

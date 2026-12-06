@@ -103,14 +103,15 @@ runs:
       with:
         bun-version: latest
 
-    - name: Install Pokkum CLI
+    - name: Resolve Pokkum CLI version
+      id: pokkum-version
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
 
-        # install.sh covers darwin and linux only. Say so here rather than
+        # The installer covers darwin and linux only. Say so here rather than
         # letting a Windows runner fail several lines deeper inside the
         # installer with an opaque uname message.
         case "${RUNNER_OS:-}" in
@@ -123,6 +124,7 @@ runs:
 
         if command -v pokkum >/dev/null 2>&1; then
           echo "pokkum CLI already installed: $(pokkum version 2>/dev/null | head -n 1 || true)"
+          echo "skip=true" >> "$GITHUB_OUTPUT"
           exit 0
         fi
 
@@ -156,6 +158,41 @@ runs:
           esac
         fi
 
+        # "latest" is resolved to a concrete tag here, so the archive cache
+        # below has a stable key (a cache keyed on "latest" would keep serving
+        # the first release it saw).
+        if [ "$version" = "latest" ]; then
+          version="$(curl -fsSL "https://api.github.com/repos/CreativeBeastDesign/pokkum/releases/latest" |
+            sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+          [ -n "$version" ] || version="latest"
+        fi
+        case "$version" in
+          v*) ;;
+          latest) ;;
+          *) version="v$version" ;;
+        esac
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "skip=false" >> "$GITHUB_OUTPUT"
+
+    # Release archives are cached per version, OS and architecture. A hit only
+    # saves the download: install.sh still fetches checksums.txt fresh and
+    # verifies the cached archive against it, discarding it on a mismatch.
+    - name: Cache Pokkum CLI archive
+      if: steps.pokkum-version.outputs.skip != 'true' && steps.pokkum-version.outputs.version != 'latest'
+      uses: actions/cache@v4
+      with:
+        path: ~/.pokkum/archives
+        key: pokkum-cli-${{ steps.pokkum-version.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Install Pokkum CLI
+      if: steps.pokkum-version.outputs.skip != 'true'
+      shell: bash
+      env:
+        RESOLVED_VERSION: ${{ steps.pokkum-version.outputs.version }}
+      run: |
+        set -euo pipefail
+        version="$RESOLVED_VERSION"
+
         INSTALL_DIR="$HOME/.pokkum/bin"
         mkdir -p "$INSTALL_DIR"
 
@@ -172,6 +209,7 @@ runs:
           POKKUM_INSTALL_DIR="$INSTALL_DIR" sh "${GITHUB_ACTION_PATH}/install.sh"
         else
           POKKUM_VERSION="$version" POKKUM_INSTALL_DIR="$INSTALL_DIR" \
+            POKKUM_ARCHIVE_CACHE="$HOME/.pokkum/archives" \
             sh "${GITHUB_ACTION_PATH}/install.sh"
         fi
 

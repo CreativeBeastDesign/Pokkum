@@ -214,3 +214,70 @@ func TestDoctor_CheckBaseImageSecurity_CachedAudit(t *testing.T) {
 		}
 	})
 }
+
+// TestDoctor_CheckBaseImageSecurity_CachedAuditFollowsPolicy pins that doctor
+// reads a cached audit the way the build's --fail-on-cve gate does: a base
+// whose only CRITICAL finding has no fix passes by default, fails under
+// POKKUM_FAIL_ON_UNFIXED, and a record that does not match max_severity is
+// read strictly.
+func TestDoctor_CheckBaseImageSecurity_CachedAuditFollowsPolicy(t *testing.T) {
+	lock := func(recordMax string) string {
+		return `{
+			"version": 1,
+			"updated_at": "2026-12-06T00:00:00Z",
+			"bases": {
+				"distroless": {
+					"ref": "gcr.io/distroless/cc-debian12:nonroot",
+					"digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+					"pinned_ref": "gcr.io/distroless/cc-debian12@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+					"updated_at": "2026-12-06T00:00:00Z",
+					"last_scanned_at": "2026-12-06T00:00:00Z",
+					"vulnerabilities_count": 3,
+					"max_severity": "CRITICAL",
+					"scan": {"max_severity": "` + recordMax + `", "max_fixable_severity": "HIGH", "max_unfixed_severity": "CRITICAL", "unfixed_count": 1}
+				}
+			}
+		}`
+	}
+	run := func(t *testing.T, recordMax string) ports.DoctorCheck {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(dir+"/pokkum.lock", []byte(lock(recordMax)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return checkBaseImageSecurity(dir, nil)
+	}
+
+	t.Run("unfixed critical does not fail by default", func(t *testing.T) {
+		t.Setenv("POKKUM_FAIL_ON_UNFIXED", "")
+		if c := run(t, "CRITICAL"); !c.Passed {
+			t.Errorf("only an unfixed CRITICAL is recorded; a build would pass, doctor failed: %s", c.Message)
+		}
+	})
+	t.Run("POKKUM_FAIL_ON_UNFIXED counts it", func(t *testing.T) {
+		t.Setenv("POKKUM_FAIL_ON_UNFIXED", "1")
+		if c := run(t, "CRITICAL"); c.Passed {
+			t.Errorf("strict policy must fail on the unfixed CRITICAL")
+		}
+	})
+	t.Run("mismatched record is read strictly", func(t *testing.T) {
+		t.Setenv("POKKUM_FAIL_ON_UNFIXED", "")
+		if c := run(t, "HIGH"); c.Passed {
+			t.Errorf("a record from a different audit must not relax the gate")
+		}
+	})
+}
+
+func TestBaseAuditSummary(t *testing.T) {
+	entry := ports.BaseLockEntry{VulnerabilitiesCount: 3, MaxSeverity: "CRITICAL",
+		Scan: &ports.ScanRecord{MaxSeverity: ports.SeverityCritical, MaxFixableSeverity: ports.SeverityHigh, MaxUnfixedSeverity: ports.SeverityCritical, UnfixedCount: 1}}
+	got := baseAuditSummary(entry)
+	want := "3 vulns, max fixable: high, 1 with no fix (max critical, counted only with --fail-on-unfixed)"
+	if got != want {
+		t.Errorf("got %q\nwant %q", got, want)
+	}
+	entry.Scan = nil
+	if got := baseAuditSummary(entry); got != "3 vulns, max: CRITICAL" {
+		t.Errorf("legacy lock: got %q", got)
+	}
+}

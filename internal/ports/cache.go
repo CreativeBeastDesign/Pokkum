@@ -52,6 +52,8 @@ type RemoteCacheInputRequest struct {
 	NoPrune             bool
 	KeepVendor          []string
 	NoPrecompress       bool
+	PrecompressZstd     bool
+	NoPruneUnreachable  bool
 	NoStrip             bool
 	NoInject            bool
 	NoMinify            bool

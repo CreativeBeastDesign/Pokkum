@@ -69,7 +69,8 @@ var fieldMeta = buildFieldMeta()
 // real parser happily loads, failing this package's own
 // "schema accepts what the parser accepts" test.
 var baseDescription = "Base image tier: one of the built-in presets (\"" +
-	string(ports.BaseImageDistroless) + "\", \"" + string(ports.BaseImageChainguard) + "\", \"" +
+	string(ports.BaseImageDistroless) + "\", \"" + string(ports.BaseImageDistrolessNoSSL) + "\", \"" +
+	string(ports.BaseImageChainguard) + "\", \"" + string(ports.BaseImageChainguardStatic) + "\", \"" +
 	string(ports.BaseImageDistrolessNode) + "\") or an explicit image reference (e.g. " +
 	"\"registry/repo:tag\" or \"repo@sha256:...\"), which core.ParseBaseImageSpec treats " +
 	"as a custom base. Not restricted to an enum here for that reason."

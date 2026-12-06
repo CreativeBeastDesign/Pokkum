@@ -313,7 +313,7 @@ func (p *Packager) Build(ctx context.Context, req ports.PackageRequest) (v1.Imag
 		// client/vendor/native/prerendered are explicitly excluded here —
 		// each is packaged into its own layer below/elsewhere, and without
 		// this they'd be duplicated into /app/server too.
-		serverLayer, _, serverRecs, err := BuildDirectoryTreeLayerWithPruning(ctx, req.Platform, req.AppServerDir, ports.AppServerDirPrefix, ts, req.Compression, pruneutils.PruneOptions{NoPrune: true, ExcludeDirs: []string{"client", "vendor", "native", "prerendered"}})
+		serverLayer, _, serverRecs, err := BuildDirectoryTreeLayerWithPruning(ctx, req.Platform, req.AppServerDir, ports.AppServerDirPrefix, ts, req.Compression, pruneutils.PruneOptions{NoPrune: true, ExcludeDirs: []string{"client", "vendor", "native", "prerendered"}, StripSourcemaps: !req.Sourcemap, KeepSourcemap: req.Sourcemap})
 		if err != nil {
 			return nil, fmt.Errorf("packager: build %s: server layer: %w", req.Platform, err)
 		}
@@ -321,8 +321,121 @@ func (p *Packager) Build(ctx context.Context, req ports.PackageRequest) (v1.Imag
 
 		addenda = append(addenda,
 			mutate.Addendum{Layer: supervisorLayer, MediaType: layerMediaType, History: v1.History{Created: v1.Time{Time: ts}, CreatedBy: historySupervisorCreatedBy}},
-			mutate.Addendum{Layer: serverLayer, MediaType: layerMediaType, History: v1.History{Created: v1.Time{Time: ts}, CreatedBy: "pokkum: add /app/server"}},
 		)
+		serverAddendum := mutate.Addendum{Layer: serverLayer, MediaType: layerMediaType, History: v1.History{Created: v1.Time{Time: ts}, CreatedBy: "pokkum: add /app/server"}}
+
+		if req.AppVendorDir != "" {
+			if info, err := os.Stat(req.AppVendorDir); err == nil && info.IsDir() {
+				if !req.NoStrip {
+					stripped, skipped, stripErr := stripTreeOnce(ctx, req.AppVendorDir, ts)
+					p.warnUnstripped(req.AppVendorDir, stripped, skipped, stripErr)
+				}
+				pruneOpts := pruneutils.PruneOptions{
+					NoPrune:       req.NoPrune,
+					KeepSourcemap: req.Sourcemap,
+					KeepPatterns:  req.KeepVendor,
+				}
+				vendorEpoch, err := dependencyTreeEpoch(ctx, req.AppVendorDir, pruneOpts)
+				if err != nil {
+					return nil, fmt.Errorf("packager: build %s: vendor layer: %w", req.Platform, err)
+				}
+				vendorLayer, pruned, vendorRecs, err := BuildDirectoryTreeLayerWithPruning(ctx, req.Platform, req.AppVendorDir, ports.AppVendorDirPrefix, vendorEpoch, req.Compression, pruneOpts)
+				if err != nil {
+					return nil, fmt.Errorf("packager: build %s: vendor layer: %w", req.Platform, err)
+				}
+				attestRecords = append(attestRecords, vendorRecs...)
+				if pruned.FilesPruned > 0 {
+					p.logger().Info("pruned vendor layer junk files",
+						"platform", req.Platform.String(),
+						"files_pruned", pruned.FilesPruned,
+						"bytes_saved", pruned.BytesSaved)
+				}
+				addenda = append(addenda, mutate.Addendum{
+					Layer:     vendorLayer,
+					MediaType: layerMediaType,
+					History:   v1.History{Created: v1.Time{Time: ts}, CreatedBy: "pokkum: add " + ports.AppVendorDirPrefix},
+				})
+			}
+		}
+
+		if req.AppNodeModulesDir != "" {
+			if info, err := os.Stat(req.AppNodeModulesDir); err == nil && info.IsDir() {
+				// The project's production dependencies, mounted where module
+				// resolution actually looks. Pruned like the vendor layer —
+				// a node_modules tree carries a lot of files no runtime reads
+				// (docs, tests, sourcemaps) — but never stripped, since these
+				// are third-party artifacts whose bytes should stay as the
+				// lockfile pinned them.
+				pruneOpts := pruneutils.PruneOptions{
+					NoPrune:       req.NoPrune,
+					KeepSourcemap: req.Sourcemap,
+					KeepPatterns:  req.KeepVendor,
+				}
+				if !req.NoPrune && !req.NoPruneUnreachable {
+					// JavaScript nothing can load: CDN/UMD bundles, alternate
+					// builds, tests. Seeded from the app's own output, which is
+					// how it reaches its dependencies.
+					unreachable, err := unreachableOnce(ctx, req.AppNodeModulesDir, []string{req.AppServerDir, req.AppVendorDir})
+					if err != nil {
+						return nil, fmt.Errorf("packager: build %s: node_modules reachability: %w", req.Platform, err)
+					}
+					pruneOpts.ExcludeFiles = unreachable
+				}
+				// Timestamped from the tree, not the commit: see dependencyTreeEpoch.
+				nmEpoch, err := dependencyTreeEpoch(ctx, req.AppNodeModulesDir, pruneOpts)
+				if err != nil {
+					return nil, fmt.Errorf("packager: build %s: node_modules layer: %w", req.Platform, err)
+				}
+				nmLayer, pruned, nmRecs, err := BuildDirectoryTreeLayerWithPruning(ctx, req.Platform, req.AppNodeModulesDir, ports.AppNodeModulesDirPrefix, nmEpoch, req.Compression, pruneOpts)
+				if err != nil {
+					return nil, fmt.Errorf("packager: build %s: node_modules layer: %w", req.Platform, err)
+				}
+				attestRecords = append(attestRecords, nmRecs...)
+				if pruned.FilesPruned > 0 {
+					p.logger().Info("pruned node_modules layer junk files",
+						"platform", req.Platform.String(),
+						"files_pruned", pruned.FilesPruned,
+						"bytes_saved", pruned.BytesSaved)
+				}
+				addenda = append(addenda, mutate.Addendum{
+					Layer:     nmLayer,
+					MediaType: layerMediaType,
+					History:   v1.History{Created: v1.Time{Time: ts}, CreatedBy: "pokkum: add " + ports.AppNodeModulesDirPrefix},
+				})
+			}
+		}
+
+		if req.AppNativeDir != "" {
+			if info, err := os.Stat(req.AppNativeDir); err == nil && info.IsDir() {
+				if !req.NoStrip {
+					stripped, skipped, stripErr := stripTreeOnce(ctx, req.AppNativeDir, ts)
+					p.warnUnstripped(req.AppNativeDir, stripped, skipped, stripErr)
+				}
+				nativeEpoch, err := dependencyTreeEpoch(ctx, req.AppNativeDir, pruneutils.PruneOptions{NoPrune: true})
+				if err != nil {
+					return nil, fmt.Errorf("packager: build %s: native layer: %w", req.Platform, err)
+				}
+				nativeLayer, _, nativeRecs, err := BuildDirectoryTreeLayerWithPruning(ctx, req.Platform, req.AppNativeDir, ports.AppNativeDirPrefix, nativeEpoch, req.Compression, pruneutils.PruneOptions{NoPrune: true})
+				if err != nil {
+					return nil, fmt.Errorf("packager: build %s: native layer: %w", req.Platform, err)
+				}
+				attestRecords = append(attestRecords, nativeRecs...)
+				addenda = append(addenda, mutate.Addendum{
+					Layer:     nativeLayer,
+					MediaType: layerMediaType,
+					History:   v1.History{Created: v1.Time{Time: ts}, CreatedBy: "pokkum: add " + ports.AppNativeDirPrefix},
+				})
+			}
+		}
+		// Layers are ordered by how often they change, least volatile first:
+		// Bun and the supervisor (per Bun/Pokkum version), then the dependency
+		// trees (timestamped from their own content, see dependencyTreeEpoch),
+		// then this build's own server, client and prerendered output. A
+		// runtime extracts layers in order and can reuse an unchanged prefix,
+		// so an app-only deploy no longer re-extracts node_modules after a
+		// changed /app/server. The paths are disjoint, so the order changes no
+		// file in the extracted tree; only the overlay must stay below client.
+		addenda = append(addenda, serverAddendum)
 
 		// The asset overlay layer (if any) is appended BEFORE the current
 		// build's own client layer, deliberately — OCI layers apply in
@@ -368,86 +481,6 @@ func (p *Packager) Build(ctx context.Context, req ports.PackageRequest) (v1.Imag
 			}
 		}
 
-		if req.AppVendorDir != "" {
-			if info, err := os.Stat(req.AppVendorDir); err == nil && info.IsDir() {
-				if !req.NoStrip {
-					stripped, skipped, stripErr := stripTreeOnce(ctx, req.AppVendorDir, ts)
-					p.warnUnstripped(req.AppVendorDir, stripped, skipped, stripErr)
-				}
-				pruneOpts := pruneutils.PruneOptions{
-					NoPrune:       req.NoPrune,
-					KeepSourcemap: req.Sourcemap,
-					KeepPatterns:  req.KeepVendor,
-				}
-				vendorLayer, pruned, vendorRecs, err := BuildDirectoryTreeLayerWithPruning(ctx, req.Platform, req.AppVendorDir, ports.AppVendorDirPrefix, ts, req.Compression, pruneOpts)
-				if err != nil {
-					return nil, fmt.Errorf("packager: build %s: vendor layer: %w", req.Platform, err)
-				}
-				attestRecords = append(attestRecords, vendorRecs...)
-				if pruned.FilesPruned > 0 {
-					p.logger().Info("pruned vendor layer junk files",
-						"platform", req.Platform.String(),
-						"files_pruned", pruned.FilesPruned,
-						"bytes_saved", pruned.BytesSaved)
-				}
-				addenda = append(addenda, mutate.Addendum{
-					Layer:     vendorLayer,
-					MediaType: layerMediaType,
-					History:   v1.History{Created: v1.Time{Time: ts}, CreatedBy: "pokkum: add " + ports.AppVendorDirPrefix},
-				})
-			}
-		}
-
-		if req.AppNodeModulesDir != "" {
-			if info, err := os.Stat(req.AppNodeModulesDir); err == nil && info.IsDir() {
-				// The project's production dependencies, mounted where module
-				// resolution actually looks. Pruned like the vendor layer —
-				// a node_modules tree carries a lot of files no runtime reads
-				// (docs, tests, sourcemaps) — but never stripped, since these
-				// are third-party artifacts whose bytes should stay as the
-				// lockfile pinned them.
-				pruneOpts := pruneutils.PruneOptions{
-					NoPrune:       req.NoPrune,
-					KeepSourcemap: req.Sourcemap,
-					KeepPatterns:  req.KeepVendor,
-				}
-				nmLayer, pruned, nmRecs, err := BuildDirectoryTreeLayerWithPruning(ctx, req.Platform, req.AppNodeModulesDir, ports.AppNodeModulesDirPrefix, ts, req.Compression, pruneOpts)
-				if err != nil {
-					return nil, fmt.Errorf("packager: build %s: node_modules layer: %w", req.Platform, err)
-				}
-				attestRecords = append(attestRecords, nmRecs...)
-				if pruned.FilesPruned > 0 {
-					p.logger().Info("pruned node_modules layer junk files",
-						"platform", req.Platform.String(),
-						"files_pruned", pruned.FilesPruned,
-						"bytes_saved", pruned.BytesSaved)
-				}
-				addenda = append(addenda, mutate.Addendum{
-					Layer:     nmLayer,
-					MediaType: layerMediaType,
-					History:   v1.History{Created: v1.Time{Time: ts}, CreatedBy: "pokkum: add " + ports.AppNodeModulesDirPrefix},
-				})
-			}
-		}
-
-		if req.AppNativeDir != "" {
-			if info, err := os.Stat(req.AppNativeDir); err == nil && info.IsDir() {
-				if !req.NoStrip {
-					stripped, skipped, stripErr := stripTreeOnce(ctx, req.AppNativeDir, ts)
-					p.warnUnstripped(req.AppNativeDir, stripped, skipped, stripErr)
-				}
-				nativeLayer, _, nativeRecs, err := BuildDirectoryTreeLayerWithPruning(ctx, req.Platform, req.AppNativeDir, ports.AppNativeDirPrefix, ts, req.Compression, pruneutils.PruneOptions{NoPrune: true})
-				if err != nil {
-					return nil, fmt.Errorf("packager: build %s: native layer: %w", req.Platform, err)
-				}
-				attestRecords = append(attestRecords, nativeRecs...)
-				addenda = append(addenda, mutate.Addendum{
-					Layer:     nativeLayer,
-					MediaType: layerMediaType,
-					History:   v1.History{Created: v1.Time{Time: ts}, CreatedBy: "pokkum: add " + ports.AppNativeDirPrefix},
-				})
-			}
-		}
 		var prerenderedRecs []attestutils.Record
 		if addenda, prerenderedRecs, err = appendPrerenderedLayer(ctx, p.logger(), req, ts, layerMediaType, addenda); err != nil {
 			return nil, err
@@ -471,10 +504,15 @@ func (p *Packager) Build(ctx context.Context, req ports.PackageRequest) (v1.Imag
 		if req.AppClientDir != "" {
 			if info, err := os.Stat(req.AppClientDir); err == nil && info.IsDir() {
 				if !req.NoPrecompress {
-					// pokkum-static genuinely negotiates zstd, unlike the
-					// layered strategy's sirv server — keep all three formats.
-					if err := precompressutils.PrecompressDirectory(req.AppClientDir, ts, precompressutils.PrecompressOptions{Gzip: true, Brotli: true, Zstd: true}); err != nil {
-						p.logger().Warn("packager: precompressing the client tree failed; the image will ship without some gzip/brotli/zstd sidecars", "dir", req.AppClientDir, "err", err)
+					// Brotli and gzip only. pokkum-static can serve .zst, but it
+					// walks a fixed br -> gzip -> zstd preference (q-values only
+					// accept or reject), so a .zst copy is served only to a client
+					// that refuses both br and gzip — in practice nobody. Writing
+					// one anyway made the precompressed copies a third larger
+					// (measured: client layer 91 KB -> 122 KB gzipped), so it
+					// is opt-in (--precompress-zstd).
+					if err := precompressutils.PrecompressDirectory(req.AppClientDir, ts, precompressutils.PrecompressOptions{Gzip: true, Brotli: true, Zstd: req.PrecompressZstd}); err != nil {
+						p.logger().Warn("packager: precompressing the client tree failed; the image will ship without some gzip/brotli sidecars", "dir", req.AppClientDir, "err", err)
 					}
 				}
 				clientLayer, err := BuildDirectoryTreeLayer(ctx, req.Platform, req.AppClientDir, ports.AppClientDirPrefix, ts, req.Compression)
@@ -678,9 +716,10 @@ func appendPrerenderedLayer(ctx context.Context, log *slog.Logger, req ports.Pac
 		return addenda, nil, nil
 	}
 	if !req.NoPrecompress {
-		// Only pokkum-static (--strategy=static) negotiates zstd; the layered
-		// strategy's sirv server never does, so skip generating dead bytes.
-		opts := precompressutils.PrecompressOptions{Gzip: true, Brotli: true, Zstd: req.Strategy.ApplyStatic()}
+		// Brotli and gzip for every strategy: sirv never negotiates zstd, and
+		// pokkum-static prefers br and gzip over it (see the client-tree call).
+		// --precompress-zstd adds .zst for the static strategy only.
+		opts := precompressutils.PrecompressOptions{Gzip: true, Brotli: true, Zstd: req.PrecompressZstd && req.Strategy.ApplyStatic()}
 		if err := precompressutils.PrecompressDirectory(req.AppPrerenderedDir, ts, opts); err != nil {
 			log.Warn("packager: precompressing the prerendered tree failed; the image will ship without some sidecars", "dir", req.AppPrerenderedDir, "err", err)
 		}
@@ -1019,4 +1058,25 @@ func (p *Packager) warnUnstripped(dir string, stripped int, skipped []string, er
 	if err != nil {
 		p.logger().Warn("strip directory walk failed", "dir", dir, "err", err)
 	}
+}
+
+type unreachableMemo struct {
+	once  sync.Once
+	files []string
+	err   error
+}
+
+// unreachableOnce runs pruneutils.UnreachableModuleFiles once per build for a
+// tree: every platform of a multi-platform build ships the same node_modules
+// tree, and the analysis reads every reachable file of it.
+func unreachableOnce(ctx context.Context, nodeModulesDir string, seedDirs []string) ([]string, error) {
+	st, ok := buildStateFrom(ctx)
+	if !ok {
+		return pruneutils.UnreachableModuleFiles(nodeModulesDir, seedDirs)
+	}
+	key := nodeModulesDir + "\x00" + strings.Join(seedDirs, "\x00")
+	entry, _ := st.unreachable.LoadOrStore(key, &unreachableMemo{})
+	m := entry.(*unreachableMemo)
+	m.once.Do(func() { m.files, m.err = pruneutils.UnreachableModuleFiles(nodeModulesDir, seedDirs) })
+	return slices.Clone(m.files), m.err
 }

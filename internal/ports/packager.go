@@ -687,8 +687,14 @@ type PackageRequest struct {
 	// Sourcemap indicates whether sourcemaps should be preserved during packaging.
 	Sourcemap bool
 
-	// NoPrecompress disables build-time static asset pre-compression (.gz, .br, .zst).
+	// NoPrecompress disables build-time static asset pre-compression (.gz, .br).
 	NoPrecompress bool
+
+	// PrecompressZstd also writes .zst copies for the static strategy.
+	PrecompressZstd bool
+
+	// NoPruneUnreachable keeps node_modules files nothing can load.
+	NoPruneUnreachable bool
 
 	// NoStrip disables stripping unneeded debug symbols from native .node ELF addons.
 	NoStrip bool
