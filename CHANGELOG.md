@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **Built with Go 1.27.4** (from 1.27.3), which fixes GO-2026-6859 in `net/http`, and with
+  OpenTelemetry Go 1.47.0 (from 1.45.0), which fixes GO-2026-6974. Both were reachable from
+  Pokkum's code, and the v1.5.0 binaries were built before the fixes.
+
 ## [v1.5.0] — 2026-12-06
 
 Smaller images, cheaper deploys, and a vulnerability scanner that now sees what trivy sees.
