@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v1.5.0] — 2026-12-06
+
 Smaller images, cheaper deploys, and a vulnerability scanner that now sees what trivy sees.
 
 ### Changed
