@@ -113,14 +113,16 @@ func TestRealBuild_StrategyLayered_AdapterNode6(t *testing.T) {
 		t.Fatalf("%s not in the image; the adapter-node 6 layout changed", adapterNode6ImplPath)
 	}
 	for _, want := range []string{
-		`${(process.env.POKKUM_CLIENT_DIR || dir + "/client")}${base}`,
-		`${(process.env.POKKUM_PRERENDERED_DIR || dir + "/prerendered")}${base}`,
+		"${(process.env.POKKUM_CLIENT_DIR || `${dir}/client`)}${base}",
+		"${(process.env.POKKUM_PRERENDERED_DIR || `${dir}/prerendered`)}${base}",
 	} {
 		if !strings.Contains(impl, want) {
 			t.Errorf("packaged handler implementation does not contain %q", want)
 		}
 	}
-	if strings.Contains(impl, "${dir}/client") || strings.Contains(impl, "${dir}/prerendered") {
+	// Every remaining ${dir}/... must be the default inside a wrap.
+	rest := strings.NewReplacer("`${dir}/client`", "", "`${dir}/prerendered`", "").Replace(impl)
+	if strings.Contains(rest, "${dir}/client") || strings.Contains(rest, "${dir}/prerendered") {
 		t.Error("packaged handler implementation still resolves a tree from ${dir} unpatched")
 	}
 	if got := strings.TrimSpace(files["app/server/handler.js"]); got != `export * from './server/handler.js';` {

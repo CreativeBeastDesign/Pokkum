@@ -110,7 +110,7 @@ func applyDirPatch(src string, sub compiledSubdir) (string, bool) {
 			if start > 0 && (isIdentByte(s[start-1]) || s[start-1] == '.') {
 				continue
 			}
-			if strings.HasSuffix(s[:start], guard) {
+			if strings.HasSuffix(s[:start], guard) || inLineComment(s, start) {
 				continue
 			}
 			b.WriteString(s[last:start])
@@ -125,17 +125,43 @@ func applyDirPatch(src string, sub compiledSubdir) (string, bool) {
 	src = wrap(sub.concat, src)
 
 	// Template form: `${dir}/client${base}` becomes
-	// `${(process.env.POKKUM_CLIENT_DIR || dir + "/client")}${base}`. The
-	// rewritten literal no longer contains `${dir}/client`, so this half is
-	// idempotent by construction, and the inserted `dir + "/client"` is
-	// preceded by the guard, so the concat rule above leaves it alone on a
-	// second pass.
-	src = sub.template.ReplaceAllStringFunc(src, func(m string) string {
-		g := sub.template.FindStringSubmatch(m)
-		patched = true
-		return `${(` + guard + g[1] + ` + "/` + sub.segment + `")}` + g[2]
-	})
+	// `${(process.env.POKKUM_CLIENT_DIR || `${dir}/client`)}${base}`. The
+	// default is itself a nested template literal, so the rewrite is valid
+	// JavaScript even if the match was inside an ordinary string (where it
+	// is inert text) and not a template. The nested `${dir}/client` is
+	// preceded by the guard and a backtick, which marks it as already
+	// rewritten, so a second pass leaves it alone.
+	{
+		var b strings.Builder
+		last := 0
+		for _, m := range sub.template.FindAllStringSubmatchIndex(src, -1) {
+			start, end := m[0], m[1]
+			if strings.HasSuffix(src[:start], guard+"`") || inLineComment(src, start) {
+				continue
+			}
+			ident := src[m[2]:m[3]]
+			follow := src[m[4]:m[5]]
+			b.WriteString(src[last:start])
+			b.WriteString("${(" + guard + "`${" + ident + "}/" + sub.segment + "`)}" + follow)
+			last = end
+			patched = true
+		}
+		b.WriteString(src[last:])
+		src = b.String()
+	}
 	return src, patched
+}
+
+// inLineComment reports whether offset i in s sits on a line that starts a
+// comment (`//`, `/*`, or a JSDoc ` * ` continuation). Generated handlers
+// document their paths in such comments; counting a match there as patched
+// would report success while redirecting nothing. A comment after code on the
+// same line is not detected: telling it apart from `//` inside a string needs
+// a tokenizer, and adapter-node's output does not put one there.
+func inLineComment(s string, i int) bool {
+	lineStart := strings.LastIndexByte(s[:i], '\n') + 1
+	prefix := strings.TrimLeft(s[lineStart:i], " \t")
+	return strings.HasPrefix(prefix, "//") || strings.HasPrefix(prefix, "/*") || strings.HasPrefix(prefix, "*")
 }
 
 // applyClientPatch wraps every recognised client-path expression in src so it
@@ -175,10 +201,11 @@ var (
 	// export { handler };
 	// (Rolldown, the adapter-node 6.0.0-next release candidates.) The two are
 	// required together: an import alone is not evidence of a barrel, since a
-	// module may import a handler to use it. The `\}\s*;` anchor excludes
-	// `export { handler } from '...'`, which the pattern above covers.
+	// module may import a handler to use it. The anchor (a `;` or the end of
+	// the line after the brace) excludes `export { handler } from '...'`,
+	// which the pattern above covers, without requiring the semicolon.
 	handlerSplitImportPattern = regexp.MustCompile(`import\s*\{[^}]*\bhandler\b[^}]*\}\s*from\s*['"]([^'"]+)['"]`)
-	handlerLocalExportPattern = regexp.MustCompile(`export\s*\{[^}]*\bhandler\b[^}]*\}\s*;`)
+	handlerLocalExportPattern = regexp.MustCompile(`(?m)export\s*\{[^}]*\bhandler\b[^}]*\}[ \t]*(?:;|$)`)
 
 	// export * from './server/handler.js';
 	// (adapter-node 6.x's build/handler.js.) `export * as ns from` binds a

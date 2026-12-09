@@ -19,8 +19,8 @@ const (
 	an607Dir       = "bundled-6.0.7"
 	an607ImplRel   = "server/adapter-node-handler.js"
 	an607MiddleRel = "server/handler.js"
-	clientTplWrap  = `${(process.env.POKKUM_CLIENT_DIR || dir + "/client")}${base}`
-	prerendTplWrap = `${(process.env.POKKUM_PRERENDERED_DIR || dir + "/prerendered")}${base}`
+	clientTplWrap  = "${(process.env.POKKUM_CLIENT_DIR || `${dir}/client`)}${base}"
+	prerendTplWrap = "${(process.env.POKKUM_PRERENDERED_DIR || `${dir}/prerendered`)}${base}"
 	clientTplRaw   = "`${dir}/client${base}`"
 	prerendTplRaw  = "`${dir}/prerendered${base}`"
 )
@@ -92,7 +92,9 @@ func TestPatchPrerenderedHandler_RealAdapterNode607(t *testing.T) {
 	if n := strings.Count(impl, prerendTplWrap); n != 1 {
 		t.Errorf("expected 1 patched prerendered template literal, found %d", n)
 	}
-	if strings.Contains(impl, "${dir}/client") || strings.Contains(impl, "${dir}/prerendered") {
+	// Every remaining ${dir}/... must be the default inside a wrap.
+	rest := strings.NewReplacer("`${dir}/client`", "", "`${dir}/prerendered`", "").Replace(impl)
+	if strings.Contains(rest, "${dir}/client") || strings.Contains(rest, "${dir}/prerendered") {
 		t.Error("an unpatched ${dir}/client or ${dir}/prerendered remains in the implementation module")
 	}
 
@@ -180,10 +182,10 @@ func TestApplyDirPatch_Shapes(t *testing.T) {
 		want string // "" means: must not match
 	}{
 		// adapter-node 6.x
-		{"template with base", "x(`${dir}/client${base}`)", "x(`${(process.env.POKKUM_CLIENT_DIR || dir + \"/client\")}${base}`)"},
-		{"template end of literal", "x(`${dir}/client`)", "x(`${(process.env.POKKUM_CLIENT_DIR || dir + \"/client\")}`)"},
-		{"template further segment", "x(`${dir}/client/x`)", "x(`${(process.env.POKKUM_CLIENT_DIR || dir + \"/client\")}/x`)"},
-		{"template spaced and renamed", "x(`${ dir$1 }/client${base}`)", "x(`${(process.env.POKKUM_CLIENT_DIR || dir$1 + \"/client\")}${base}`)"},
+		{"template with base", "x(`${dir}/client${base}`)", "x(`${(process.env.POKKUM_CLIENT_DIR || `${dir}/client`)}${base}`)"},
+		{"template end of literal", "x(`${dir}/client`)", "x(`${(process.env.POKKUM_CLIENT_DIR || `${dir}/client`)}`)"},
+		{"template further segment", "x(`${dir}/client/x`)", "x(`${(process.env.POKKUM_CLIENT_DIR || `${dir}/client`)}/x`)"},
+		{"template spaced and renamed", "x(`${ dir$1 }/client${base}`)", "x(`${(process.env.POKKUM_CLIENT_DIR || `${dir$1}/client`)}${base}`)"},
 		// adapter-node 3/5 and variants a bundler may produce
 		{"join single quote", "serve(path.join(dir, 'client'), true)", "serve((process.env.POKKUM_CLIENT_DIR || path.join(dir, 'client')), true)"},
 		{"join renamed module", `serve(node_path.join(dir, "client"))`, `serve((process.env.POKKUM_CLIENT_DIR || node_path.join(dir, "client")))`},
@@ -200,6 +202,8 @@ func TestApplyDirPatch_Shapes(t *testing.T) {
 		{"join on a computed member", "obj[k].join(dir, 'client')", ""},
 		{"concat on a member", "x(a.dir + '/client')", ""},
 		{"plain string", `const s = "/client";`, ""},
+		{"line comment", "// was: path.join(dir, 'client')", ""},
+		{"jsdoc comment", "\t* resolves `${dir}/client${base}` at boot", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := applyClientPatch(tc.src)
@@ -477,5 +481,39 @@ func TestHandlerReExports_NamespaceStarIsNotForwarding(t *testing.T) {
 	}
 	if got := handlerReExportTargets("/b/handler.js", "export * from './server/handler.js';\n"); len(got) != 1 || got[0] != "/b/server/handler.js" {
 		t.Errorf("handlerReExportTargets = %v, want [/b/server/handler.js]", got)
+	}
+}
+
+// TestApplyDirPatch_PatternInDoubleQuotedStringStaysValid: the template
+// rewrite must not produce a syntax error when `${dir}/client` happens to sit
+// in an ordinary string (found by the clean-context review).
+func TestApplyDirPatch_PatternInDoubleQuotedStringStaysValid(t *testing.T) {
+	patched, _ := applyHandlerPathPatches(`const msg = "serving ${dir}/client/";` + "\nexport { msg };\n")
+	assertNodeParsesModule(t, patched)
+}
+
+// TestPatchHandlerTree_CommentOnlyMatchStillFails: a path mentioned only in a
+// comment redirects nothing, so it must not count as patched.
+func TestPatchHandlerTree_CommentOnlyMatchStillFails(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"handler.js": "/**\n * Serves `${dir}/client${base}`\n */\n// was: path.join(dir, 'prerendered')\nserve(compute());\n",
+	})
+	err := patchPrerenderedEnv(filepath.Join(dir, "handler.js"), filepath.Join(dir, ".pokkum"), discLogger())
+	if err == nil || !strings.Contains(err.Error(), "no recognizable prerendered or client path pattern") {
+		t.Fatalf("expected the no-match error, got: %v", err)
+	}
+}
+
+// TestHandlerReExportTargets_SplitFormWithoutSemicolon: the local export may
+// end the line without a semicolon.
+func TestHandlerReExportTargets_SplitFormWithoutSemicolon(t *testing.T) {
+	src := "import { n as handler } from \"./server/chunk.js\"\nexport { handler }\n"
+	if got := handlerReExportTargets("/b/handler.js", src); len(got) != 1 || got[0] != "/b/server/chunk.js" {
+		t.Errorf("handlerReExportTargets = %v, want [/b/server/chunk.js]", got)
+	}
+	// The combined form must still not be mistaken for a local export.
+	if handlerLocalExportPattern.MatchString("export { handler } from './x.js';") {
+		t.Error("`export { handler } from` matched the local-export pattern")
 	}
 }
