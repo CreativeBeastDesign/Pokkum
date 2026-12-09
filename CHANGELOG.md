@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v1.5.1] — 2026-12-09
+
 ### Fixed
 
 - **SvelteKit 3 apps on a released `@sveltejs/adapter-node` 6.0.x build again.** v1.4.0 through
