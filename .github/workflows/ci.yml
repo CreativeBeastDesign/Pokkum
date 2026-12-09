@@ -282,10 +282,11 @@ jobs:
             exit 1
           fi
           passed="$(grep -c -- '--- PASS: TestRuntimeSmoke' runtime-smoke.log || true)"
-          # Layered (bun), static, and --runtime=node. Raise this floor when a
-          # smoke test is added; never lower it to make a red run green.
-          if [ "$passed" -lt 4 ]; then
-            echo "::error::only $passed runtime smoke tests passed, expected at least 4"
+          # Layered (bun), static, --runtime=node, and layered on adapter-node 6.
+          # Raise this floor when a smoke test is added; never lower it to make
+          # a red run green.
+          if [ "$passed" -lt 5 ]; then
+            echo "::error::only $passed runtime smoke tests passed, expected at least 5"
             exit 1
           fi
           echo "runtime smoke tests passed: $passed"
