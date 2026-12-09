@@ -218,7 +218,9 @@ carries the *why* that the checklist row compresses away.
 - `2026-08-22` — The reproducibility fix reached only misconfigured projects, because the passthrough path got t
 - `2026-08-21` — Every project whose vite.config.ts calls sveltekit() directly produced unreproducible images, b
 
-### fixture fidelity (3)
+### fixture fidelity (4)
+
+- `2026-12-09` — SvelteKit 3 support was verified against adapter-node `6.0.0-next.10`; every released 6.0.x (multi-level `export *` barrel, template-literal paths) failed the handler patch in v1.4.0–v1.5.0. Read before parsing any third-party generated output, or pinning a fixture to a pre-release. Row 12.
 
 - `2026-12-05` — The image scanner queried OSV by binary package (`libssl3`) where OSV keys Debian by source (`openssl`), scored `querybatch` stubs (no severity → always "medium"), parsed CVSS vectors as floats and took another release's fix version; the mock encoded the same shape. Read before touching `internal/adapters/scanner` or mocking any external API. Rows 50, 71.
 

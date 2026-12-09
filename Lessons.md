@@ -5,6 +5,16 @@ preventative rule each one produced. Newest entries first.
 
 ---
 
+## 2026-12-09 — SvelteKit 3 support was proven against an adapter-node release candidate, and every released 6.0.x broke it
+
+**Category:** fixture fidelity / upstream drift (pre-release pin)
+**Root cause:** The SvelteKit 3 handler support (the Rolldown split barrel in `handlerReExportTargets`, the `sveltekit-kit3` fixture, `TestHandlerReExportTargets_RolldownSplitForm`) was written and verified against `@sveltejs/adapter-node@6.0.0-next.10`. The released 6.0.x line (checked on 6.0.7) emits a different build: `build/handler.js` is `export * from './server/handler.js'`, which forwards again to `server/adapter-node-handler.js`, and the client and prerendered trees are template literals (`` `${dir}/client${base}` ``) rather than `path.join(dir, 'client')`. The patcher followed one named re-export and matched only `path.join`, so `Prepare` failed every such build with "no recognizable prerendered or client path pattern" (v1.4.0 through v1.5.0; MaKi's CI was the first report). Nothing re-captured the build output when 6.0.0 went stable: the only fixture pinned the RC, so every test stayed green while the shape it stood for no longer shipped. The no-match error also named only `handler.js`, which said nothing about what the patcher had seen.
+**Where:** `internal/adapters/bunexec/prerendered_patch.go` (`handlerReExportTargets`, `applyPrerenderedPatch`/`applyClientPatch`, `patchPrerenderedEnv`).
+**Fix:** `walkHandlerModules` follows `export *`, `export { handler } from` and the split form transitively (bounded, cycle-safe, inside the build dir only, symlinks resolved), and every module reached is patched. The matcher recognises `<mod>.join(<dir>, 'x')`, `` `${<dir>}/x…` `` and `<dir> + '/x'` structurally, with any identifier. The no-match error lists every module reached, the re-export shapes it saw and why any specifier was not followed. New fixture `sveltekit-kit3-adapter-node6` (kit 3.1.1, adapter-node 6.0.7), verbatim captured output in `testdata/adapter-node/bundled-6.0.7/`, a real-build test and a boot test that fetches a prerendered page and asset bytes. The RC fixture stays, as coverage of the RC shape.
+**Preventative rule:** A fixture pinned to a pre-release is evidence about that pre-release only. Code that parses a third-party tool's generated output must name the upstream version its fixtures were captured from, and support for a pre-release line is not "support for the line" until the build output has been re-captured from the first stable release. A matcher for generated code should recognise the semantic shape (any identifier, any equivalent syntax) and, when it fails, report what it saw, so the next upstream change is diagnosable from the build log. Checklist row 12.
+
+---
+
 ## 2026-10-26 — The vendor-cancellation flake came back in the sibling test the first fix never touched
 
 **Category:** flaky test / incomplete sweep

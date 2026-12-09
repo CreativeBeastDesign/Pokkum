@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **SvelteKit 3 apps on a released `@sveltejs/adapter-node` 6.0.x build again.** v1.4.0 through
+  v1.5.0 failed every such build in the SvelteKit build step with "has no recognizable
+  prerendered or client path pattern". The SvelteKit 3 support in those releases was written
+  against an adapter-node 6 release candidate; 6.0.x forwards `build/handler.js` through two
+  re-export modules (`export * from`) and writes the client and prerendered paths as template
+  literals. Pokkum now follows the handler's re-exports through any number of modules (up to 8,
+  only to files inside the build output) and recognises the template-literal and concatenated
+  path forms as well as `path.join`. adapter-node 5 and the 6.0 release candidates keep working.
+- **`read()` from `$app/server` finds client assets in adapter-node 5 images.** adapter-node 5
+  resolves the directory `read()` reads from as a template literal, which the patch did not
+  rewrite, so it looked in `/app/server/client`. It now reads `POKKUM_CLIENT_DIR` like the asset
+  handler does.
+- **The error is specific when the handler still cannot be patched.** It lists each module
+  reached from `handler.js`, the re-export statements found in it, and why any was not followed,
+  so a future adapter change can be diagnosed from the build log.
+
 ### Security
 
 - **Built with Go 1.27.4** (from 1.27.3), which fixes GO-2026-6859 in `net/http`, and with

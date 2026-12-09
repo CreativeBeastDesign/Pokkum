@@ -68,6 +68,16 @@ before trusting a claim that predates the commit it cites.
   (`tests/integration/sveltekit3_e2e_test.go`), and it also exercises
   `kit.experimental.remoteFunctions: true` end to end (three `.remote.ts`
   files surviving real Vite/Rollup bundling into `app/server/`).
+- **adapter-node 6.0.x (released)** broke the SK3 handler patch again
+  (v1.4.0–v1.5.0, fixed 2026-12-09): `handler.js` is `export *` →
+  `server/handler.js` (`export { t as handler } from`) →
+  `server/adapter-node-handler.js`, and the paths are template literals
+  (`${dir}/client${base}`). `walkHandlerModules` follows re-exports
+  transitively (bounded, inside the build dir only); the matcher recognises
+  join/template/concat forms with any identifier. Fixture
+  `testdata/fixtures/sveltekit-kit3-adapter-node6` (kit 3.1.1,
+  adapter-node 6.0.7), captured output `testdata/adapter-node/bundled-6.0.7`,
+  boot test `TestRuntimeSmoke_LayeredStrategy_AdapterNode6_ServesAssets`.
 - **Fixed `ca23684`**: the remote-functions reproducibility warning
   (`internal/adapters/bunexec/compiler.go`, now `warnIfRemoteOrderingUnfixed`,
   was `warnIfRemoteFunctionsBreakReproducibility`) used to fire
