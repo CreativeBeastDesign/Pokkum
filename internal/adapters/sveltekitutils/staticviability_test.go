@@ -689,6 +689,10 @@ func TestAnalyzeStaticViability_AgainstRealFixtures(t *testing.T) {
 			// what the CODE needs, not what the project is configured for.
 			want: StaticViable,
 		},
+		"sveltekit-kit3-adapter-node6": {
+			// One SSR page and one prerendered page, no server code.
+			want: StaticViable,
+		},
 		"sveltekit-kit3": {
 			// Real remote functions, the feature that motivated this scan.
 			want: StaticBlocked,

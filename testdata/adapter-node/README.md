@@ -164,3 +164,46 @@ The directory nesting (`server/chunks/`) is preserved from the real build so
 the fixture exercises the actual relative-path resolution
 (`./server/chunks/...` against `handler.js`'s own directory), not a flattened
 approximation.
+
+## `bundled-6.0.7/` — real adapter-node 6.0.x build output
+
+```
+bundled-6.0.7/handler.js                         <- export * from './server/handler.js';
+bundled-6.0.7/server/handler.js                  <- export { t as handler } from "./adapter-node-handler.js";
+bundled-6.0.7/server/adapter-node-handler.js     <- the real handler implementation
+```
+
+Date sourced: **2026-12-09**. Toolchain: `@sveltejs/kit@3.1.1`,
+`@sveltejs/adapter-node@6.0.7`, `vite@8.4.2` (Rolldown), built with bun
+1.3.14 from `testdata/fixtures/sveltekit-kit3-adapter-node6`
+(`bun install && SOURCE_DATE_EPOCH=1700000000 bun run build`).
+
+All three files are **verbatim** copies of that build's output, no edits.
+Only these three are kept: they are the modules the handler patch walks.
+`adapter-node-handler.js` imports `dir`, `assets` and the other build
+constants from `../adapter-node.js`; that file is not needed to exercise the
+walk and is left out.
+
+| File | SHA-256 |
+|---|---|
+| `handler.js` | `e2094669bdd34ff2dcd8703177d5993d2c6579cac39681d90ea71029519adbcb` |
+| `server/handler.js` | `d4867fcf9d5d907a018cba4f2a348978f67bd393f48e6ad9c428ddb64d00f024` |
+| `server/adapter-node-handler.js` | `3074e3bf5245e066c343be4fd06dcd8d5d08f0cce42c04152bcbb5718a739105` |
+
+Two things changed against the 6.0.0-next release candidates, and Pokkum
+v1.4.0–v1.5.0 handled neither:
+
+- **The barrel is two levels deep and starts with `export *`.** The RC
+  emitted one barrel (`import { n as handler } from "./server/chunks/…";
+  export { handler };`). 6.0.x forwards `handler.js` → `server/handler.js` →
+  `server/adapter-node-handler.js`, the first hop as `export * from`.
+- **The paths are template literals.** `create_file_map` resolves the trees
+  as `` `${dir}/client${base}` `` and `` `${dir}/prerendered${base}` ``, and
+  the `read` implementation as `` `${dir}/client${base}` `` again; there is
+  no `path.join(dir, 'client')` any more. adapter-node 5 already used the
+  template form for its `asset_dir` (see `v5/handler.js`), which Pokkum did
+  not patch, so `read()` from `$app/server` looked in `/app/server/client`.
+
+`dir` is `dirname(fileURLToPath(import.meta.url))` of `build/adapter-node.js`,
+i.e. `/app/server` in a layered image, while the trees are mounted at
+`/app/client` and `/app/prerendered`.
